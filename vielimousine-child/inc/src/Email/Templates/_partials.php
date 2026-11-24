@@ -5,6 +5,62 @@
  * @var array $ctx
  */
 
+if (!function_exists('vie_email_resolve_unit_label')) {
+    /**
+     * Resolve quantity unit label per item type.
+     * Room/combo lines render "đêm" ONLY when the item's unit is explicitly nights;
+     * otherwise they render "phòng" (or custom non-"đêm" unit) and non-room types map per item type.
+     */
+    function vie_email_resolve_unit_label(array $item): string
+    {
+        $rawType = strtolower(trim((string) (
+            $item['booking_type_raw']
+            ?? $item['item_type']
+            ?? $item['type']
+            ?? $item['booking_type']
+            ?? ''
+        )));
+        if ($rawType === 'phòng') {
+            $rawType = 'room';
+        } elseif (str_starts_with($rawType, 'combo')) {
+            $rawType = 'combo';
+        }
+
+        $unitParam = strtolower(trim((string) ($item['unit'] ?? $item['pricing_unit'] ?? '')));
+        $rawUnit   = trim((string) ($item['unit_label'] ?? ''));
+        $lowerUnit = function_exists('mb_strtolower')
+            ? mb_strtolower($rawUnit, 'UTF-8')
+            : strtolower($rawUnit);
+
+        if (in_array($rawType, ['night', 'nights', 'room_night'], true)
+            || in_array($unitParam, ['night', 'nights', 'đêm', 'dem'], true)
+        ) {
+            return $rawUnit !== '' ? $rawUnit : 'đêm';
+        }
+
+        if (in_array($rawType, ['ticket', 'tickets', 've', 'limousine', 'transport'], true)) {
+            return ($rawUnit !== '' && $lowerUnit !== 'đêm' && $lowerUnit !== 'dem') ? $rawUnit : 'vé';
+        }
+
+        if (in_array($rawType, ['day', 'days'], true)) {
+            return ($rawUnit !== '' && $lowerUnit !== 'đêm' && $lowerUnit !== 'dem') ? $rawUnit : 'ngày';
+        }
+
+        if (in_array($rawType, ['package', 'tour'], true)) {
+            return ($rawUnit !== '' && $lowerUnit !== 'đêm' && $lowerUnit !== 'dem') ? $rawUnit : 'gói';
+        }
+
+        if (in_array($rawType, ['surcharge', 'extra'], true)) {
+            return ($rawUnit !== '' && $lowerUnit !== 'đêm' && $lowerUnit !== 'dem') ? $rawUnit : 'suất';
+        }
+
+        if ($rawUnit !== '' && $lowerUnit !== 'đêm' && $lowerUnit !== 'dem') {
+            return $rawUnit;
+        }
+        return 'phòng';
+    }
+}
+
 if (!function_exists('vie_email_render_items')) {
     /**
      * Render bảng items (dùng chung cho admin/customer).
@@ -23,7 +79,7 @@ if (!function_exists('vie_email_render_items')) {
             $checkout = esc_html((string) ($item['checkout'] ?? ''));
             $nights = (int) ($item['nights'] ?? 0);
             $qty    = (int) ($item['quantity'] ?? 1);
-            $unit   = esc_html((string) ($item['unit_label'] ?? ''));
+            $unit   = esc_html(vie_email_resolve_unit_label($item));
             $adults = (int) ($item['adults'] ?? 0);
             $children = (int) ($item['children'] ?? 0);
             $childAges = esc_html((string) ($item['child_ages'] ?? ''));

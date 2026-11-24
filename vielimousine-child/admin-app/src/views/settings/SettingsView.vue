@@ -79,20 +79,25 @@ const invoiceConfig = reactive<InvoiceConfig>({
 });
 
 const TEMPLATE_LABELS: Record<string, string> = {
-  pending_payment:    'Khách: Chờ thanh toán',
-  paid:               'Khách: Đã thanh toán đủ',
-  partial:            'Khách: Đã cọc 1 phần',
-  confirmed:          'Khách: Đã xác nhận',
-  completed:          'Khách: Hoàn tất chuyến đi',
-  cancelled:          'Khách: Đã hủy',
-  admin_notification: 'Admin: Đơn mới',
-  admin_paid:         'Admin: Đã thu tiền',
-  admin_cancelled:    'Admin: Đơn bị hủy',
+  pending_payment:      'Khách: Chờ thanh toán',
+  paid:                 'Khách: Đã thanh toán đủ',
+  partial:              'Khách: Đã cọc 1 phần',
+  confirmed:            'Khách: Đã xác nhận',
+  completed:            'Khách: Hoàn tất chuyến đi',
+  cancelled:            'Khách: Đã hủy',
+  checkin_code:         'Khách: Mã nhận phòng',
+  quote_paid:           'Khách: Đã thanh toán báo giá',
+  admin_notification:   'Admin: Đơn mới',
+  admin_paid:           'Admin: Đã thu tiền',
+  admin_quote_paid:     'Admin: Đã thu tiền báo giá',
+  admin_payment_review: 'Admin: Tiền vào cần kiểm tra',
+  admin_cancelled:      'Admin: Đơn bị hủy',
 };
 
 const COMMON_PLACEHOLDERS = [
-  'site_name', 'order_code', 'customer_name', 'customer_phone',
-  'customer_email', 'total', 'paid_amount', 'remaining_amount',
+  'site_name', 'order_code', 'quote_code', 'customer_name', 'customer_phone',
+  'customer_email', 'payment_amount', 'total', 'paid_amount', 'remaining_amount',
+  'payment_status', 'transfer_memo', 'review_reason',
   'checkin', 'checkout', 'nights', 'admin_url', 'lookup_url',
 ];
 

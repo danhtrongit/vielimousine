@@ -18,7 +18,31 @@ final class EmailSettings
         'admin_paid',
         'admin_cancelled',
         'checkin_code',
+        'admin_quote_paid',
+        'quote_paid',
+        'admin_payment_review',
     ];
+
+    public const DEFAULT_SUBJECTS = [
+        'pending_payment'      => '[{site_name}] Đặt phòng #{order_code} – Chờ thanh toán',
+        'paid'                 => '[{site_name}] Đã nhận thanh toán – #{order_code}',
+        'partial'              => '[{site_name}] Đã nhận cọc {paid_amount} – #{order_code}',
+        'confirmed'            => '[{site_name}] Xác nhận đặt phòng #{order_code}',
+        'completed'            => '[{site_name}] Cảm ơn quý khách – #{order_code}',
+        'cancelled'            => '[{site_name}] Đã hủy đặt phòng #{order_code}',
+        'checkin_code'         => '[{site_name}] Mã nhận phòng #{order_code}',
+        'admin_notification'   => '[ĐẶT PHÒNG MỚI] #{order_code} – {customer_name} – {total}',
+        'admin_paid'           => '[THU TIỀN] #{order_code} +{payment_amount}',
+        'admin_cancelled'      => '[HỦY] #{order_code} hoàn {refund_amount}',
+        'admin_quote_paid'     => '[THU TIỀN] Báo giá #{quote_code} +{payment_amount}',
+        'quote_paid'           => '[{site_name}] Đã nhận thanh toán báo giá #{quote_code}',
+        'admin_payment_review' => '[CẦN KIỂM TRA] Tiền vào chưa khớp: {payment_amount}',
+    ];
+
+    public static function normalizeKey(string $key): string
+    {
+        return str_replace('-', '_', strtolower(trim($key)));
+    }
 
     /**
      * @return array{
@@ -121,7 +145,7 @@ final class EmailSettings
     public function templateOverride(string $key): ?array
     {
         $cfg = $this->all();
-        return $cfg['templates'][$key] ?? null;
+        return $cfg['templates'][self::normalizeKey($key)] ?? null;
     }
 
     public function isTemplateEnabled(string $key): bool

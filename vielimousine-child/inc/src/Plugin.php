@@ -19,6 +19,9 @@ final class Plugin
         add_action('init', [Frontend\BookingQuotePage::class, 'register']);
 
         Email\OrderEmailService::register();
+        Email\QuoteEmailService::register();
+        Email\PaymentReviewNotifier::register();
+        Service\Order\QuotePaymentOrderSync::register();
         Frontend\ShortcodeRegistry::register();
         Frontend\PublicAssets::register();
         Cron\CronRegistry::register();

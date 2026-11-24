@@ -86,6 +86,51 @@ final class Fixtures
 
             'admin_url'       => home_url('/vie-admin/orders/9999'),
             'lookup_url'      => home_url('/dat-phong-thanh-cong/?code=VIE-DEMO&phone=0901234567'),
+
+            // Quote & payment-review preview defaults
+            'quote_id'          => 888,
+            'quote_code'        => 'BQ-260610-DEMO',
+            'quote_title'       => 'Combo nghỉ dưỡng The Capella Vũng Tàu 3N2Đ',
+            'hotel_name'        => 'The Capella Vũng Tàu',
+            'room_summary'      => 'Phòng Deluxe Hướng Biển',
+            'stay_dates'        => '2026-06-10 → 2026-06-12',
+            'is_fully_paid'     => false,
+            'transfer_memo'     => 'VQ0123456789ABCDEF0123456789ABCD',
+            'payment_reference' => 'FT2616100001',
+            'transaction_id'    => 'SEPAY-DEMO-9001',
+            'received_at'       => '10/06/2026 14:30:00',
+            'public_url'        => home_url('/booking/0123456789abcdef0123456789abcdef'),
+            'review_source'     => 'Đơn hàng / Chuyển khoản',
+            'review_reason_code'=> 'amount_mismatch',
+            'review_reason'     => PaymentReviewNotifier::labelReason('amount_mismatch'),
+            'matched_entity'    => 'Đơn hàng #VIE-DEMO',
+            'matched_url'       => home_url('/vie-admin/orders/9999'),
+            'ledger_url'        => home_url('/vie-admin/payments-ledger'),
         ];
+    }
+
+    /**
+     * Context mẫu chuyên biệt theo từng template key để preview / gửi mail thử.
+     */
+    public function sampleForTemplate(string $type): array
+    {
+        $key  = str_replace('-', '_', strtolower(trim($type)));
+        $base = $this->sampleOrder();
+
+        if ($key === 'admin_quote_paid' || $key === 'quote_paid') {
+            $base['order_code']     = $base['quote_code'];
+            $base['payment_status'] = 'Thanh toán một phần';
+            $base['admin_url']      = home_url('/vie-admin/booking-quotes/888');
+            $base['lookup_url']     = $base['public_url'];
+            unset($base['cost_total'], $base['profit_total']);
+            return $base;
+        }
+
+        if ($key === 'admin_payment_review') {
+            $base['admin_url'] = $base['ledger_url'];
+            return $base;
+        }
+
+        return $base;
     }
 }

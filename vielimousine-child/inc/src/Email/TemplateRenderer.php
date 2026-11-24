@@ -85,7 +85,8 @@ final class TemplateRenderer
 
     private function includeTemplate(string $name, array $ctx): string
     {
-        $file = VIE_CHILD_PATH . '/inc/src/Email/Templates/' . $name . '.php';
+        $fileSlug = str_replace('_', '-', trim($name));
+        $file = VIE_CHILD_PATH . '/inc/src/Email/Templates/' . $fileSlug . '.php';
         if (!is_file($file)) {
             return '';
         }

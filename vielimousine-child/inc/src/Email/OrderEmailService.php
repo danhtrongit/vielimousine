@@ -20,23 +20,12 @@ final class OrderEmailService
     public const QUEUE_HOOK = 'vie_send_order_email';
 
     /** Số lần retry tối đa nếu wp_mail() fail. */
-    private const MAX_RETRY = 3;
+    private const MAX_RETRY = EmailQueue::MAX_RETRY;
 
     /** Khoảng cách giữa các lần retry (giây). */
-    private const RETRY_DELAY = 300;
+    private const RETRY_DELAY = EmailQueue::RETRY_DELAY;
 
-    private const DEFAULT_SUBJECTS = [
-        'pending_payment'    => '[{site_name}] Đặt phòng #{order_code} – Chờ thanh toán',
-        'paid'               => '[{site_name}] Đã nhận thanh toán – #{order_code}',
-        'partial'            => '[{site_name}] Đã nhận cọc {paid_amount} – #{order_code}',
-        'confirmed'          => '[{site_name}] Xác nhận đặt phòng #{order_code}',
-        'completed'          => '[{site_name}] Cảm ơn quý khách – #{order_code}',
-        'cancelled'          => '[{site_name}] Đã hủy đặt phòng #{order_code}',
-        'checkin_code'       => '[{site_name}] Mã nhận phòng #{order_code}',
-        'admin_notification' => '[ĐẶT PHÒNG MỚI] #{order_code} – {customer_name} – {total}',
-        'admin_paid'         => '[THU TIỀN] #{order_code} +{payment_amount}',
-        'admin_cancelled'    => '[HỦY] #{order_code} hoàn {refund_amount}',
-    ];
+    private const DEFAULT_SUBJECTS = EmailSettings::DEFAULT_SUBJECTS;
 
     public function __construct(
         private readonly MailService $mail,
@@ -59,6 +48,7 @@ final class OrderEmailService
         add_action(HookRegistry::ORDER_CREATED,   [$self, 'onOrderCreated'],   20, 2);
         add_action(HookRegistry::PAYMENT_LOGGED,  [$self, 'onPaymentLogged'],  20, 3);
         add_action(HookRegistry::ORDER_CONFIRMED, [$self, 'onOrderConfirmed'], 20, 2);
+        add_action(HookRegistry::ORDER_COMPLETED, [$self, 'onOrderCompleted'], 20, 2);
         add_action(HookRegistry::ORDER_CANCELLED, [$self, 'onOrderCancelled'], 20, 3);
         // WP-cron dispatcher — gọi MailService thực sự.
         add_action(self::QUEUE_HOOK, [$self, 'dispatchScheduled'], 10, 4);
@@ -88,6 +78,12 @@ final class OrderEmailService
         $this->enqueue($orderId, 'order_confirmed', []);
     }
 
+    public function onOrderCompleted(int $orderId, ?array $order): void
+    {
+        if (!is_array($order)) return;
+        $this->enqueue($orderId, 'order_completed', []);
+    }
+
     public function onOrderCancelled(int $orderId, ?array $order, $refund = null): void
     {
         if (!is_array($order)) return;
@@ -98,12 +94,13 @@ final class OrderEmailService
 
     private function enqueue(int $orderId, string $event, array $extra): void
     {
-        wp_schedule_single_event(time(), self::QUEUE_HOOK, [$orderId, $event, $extra, 0]);
+        EmailQueue::enqueue(self::QUEUE_HOOK, [$orderId, $event, $extra, 0]);
     }
 
     /**
      * WP-cron callback. Reload order/payment từ DB rồi gửi email bằng logic gốc.
-     * Nếu wp_mail fail → reschedule với attempt+1, tối đa MAX_RETRY lần.
+     * Nếu wp_mail fail → reschedule với attempt+1, tối đa MAX_RETRY lần;
+     * ghi nhận các audience đã gửi thành công vào $extra['sent'] để không gửi trùng.
      */
     public function dispatchScheduled(int $orderId, string $event, array $extra, int $attempt): void
     {
@@ -113,74 +110,141 @@ final class OrderEmailService
                 return; // order đã bị xóa cứng — không thể gửi
             }
 
+            $outcome = ['ok' => true, 'extra' => $extra];
             switch ($event) {
                 case 'order_created':
-                    $this->doOrderCreated($orderId, $order);
+                    $outcome = $this->doOrderCreated($orderId, $order, $extra);
                     break;
                 case 'payment_logged':
                     $paymentId = (int) ($extra['payment_id'] ?? 0);
                     $payment   = $paymentId > 0 ? $this->paymentRepo->find($paymentId) : null;
                     if (is_array($payment)) {
-                        $this->doPaymentLogged($payment, $order);
+                        $outcome = $this->doPaymentLogged($payment, $order, $extra);
                     }
                     break;
                 case 'order_confirmed':
-                    $this->doOrderConfirmed($orderId, $order);
+                    $outcome = $this->doOrderConfirmed($orderId, $order, $extra);
+                    break;
+                case 'order_completed':
+                    $outcome = $this->doOrderCompleted($orderId, $order, $extra);
                     break;
                 case 'order_cancelled':
-                    $this->doOrderCancelled($orderId, $order, $extra['refund'] ?? null);
+                    $outcome = $this->doOrderCancelled($orderId, $order, $extra['refund'] ?? null, $extra);
                     break;
             }
-        } catch (\Throwable $e) {
-            if ($attempt < self::MAX_RETRY) {
-                wp_schedule_single_event(
-                    time() + self::RETRY_DELAY,
+
+            if (!$outcome['ok']) {
+                EmailQueue::retry(
                     self::QUEUE_HOOK,
-                    [$orderId, $event, $extra, $attempt + 1]
+                    [$orderId, $event, $outcome['extra'], $attempt + 1],
+                    $attempt,
+                    self::MAX_RETRY,
+                    self::RETRY_DELAY,
                 );
             }
+        } catch (\Throwable $e) {
+            EmailQueue::retry(
+                self::QUEUE_HOOK,
+                [$orderId, $event, $extra, $attempt + 1],
+                $attempt,
+                self::MAX_RETRY,
+                self::RETRY_DELAY,
+            );
         }
     }
 
     // ---------- Real send logic (chỉ gọi trong dispatchScheduled) ----------
 
-    private function doOrderCreated(int $orderId, array $order): void
+    /** @return array{ok:bool,extra:array<string,mixed>} */
+    private function doOrderCreated(int $orderId, array $order, array $extra = []): array
     {
         $ctx = $this->buildContext($orderId, $order);
-        if (($order['source'] ?? '') === 'website' && !empty($order['customer_email'])) {
-            $this->sendByType('pending_payment', $ctx, (string) $order['customer_email']);
-        }
-        $this->sendByType('admin_notification', $ctx, $this->settings->adminRecipients());
+        return EmailQueue::runAudiences([
+            'customer' => function () use ($order, $ctx): ?bool {
+                if (($order['source'] ?? '') !== 'website' || empty($order['customer_email'])) {
+                    return null;
+                }
+                return $this->sendAudience('pending_payment', $ctx, (string) $order['customer_email']);
+            },
+            'admin' => fn(): ?bool => $this->sendAudience('admin_notification', $ctx, $this->settings->adminRecipients()),
+        ], $extra);
     }
 
-    private function doPaymentLogged(array $payment, array $order): void
+    /** @return array{ok:bool,extra:array<string,mixed>} */
+    private function doPaymentLogged(array $payment, array $order, array $extra = []): array
     {
         $ctx = $this->buildContext((int) $order['id'], $order, $payment);
-        $this->sendByType('admin_paid', $ctx, $this->settings->adminRecipients());
-
-        if (empty($order['customer_email'])) return;
-        $paymentStatus = (string) ($order['payment_status'] ?? '');
-        if ($paymentStatus === 'paid') {
-            $this->sendByType('paid', $ctx, (string) $order['customer_email']);
-        } elseif ($paymentStatus === 'partial' || $paymentStatus === 'deposit') {
-            $this->sendByType('partial', $ctx, (string) $order['customer_email']);
-        }
+        return EmailQueue::runAudiences([
+            'admin' => fn(): ?bool => $this->sendAudience('admin_paid', $ctx, $this->settings->adminRecipients()),
+            'customer' => function () use ($order, $ctx): ?bool {
+                $email = trim((string) ($order['customer_email'] ?? ''));
+                if ($email === '') {
+                    return null;
+                }
+                $paymentStatus = (string) ($order['payment_status'] ?? '');
+                if ($paymentStatus === 'paid') {
+                    return $this->sendAudience('paid', $ctx, $email);
+                }
+                if ($paymentStatus === 'partial') {
+                    return $this->sendAudience('partial', $ctx, $email);
+                }
+                return null;
+            },
+        ], $extra);
     }
 
-    private function doOrderConfirmed(int $orderId, array $order): void
+    /** @return array{ok:bool,extra:array<string,mixed>} */
+    private function doOrderConfirmed(int $orderId, array $order, array $extra = []): array
     {
-        if (empty($order['customer_email'])) return;
+        $email = trim((string) ($order['customer_email'] ?? ''));
+        if ($email === '') {
+            return ['ok' => true, 'extra' => $extra];
+        }
         $ctx = $this->buildContext($orderId, $order);
-        $this->sendByType('confirmed', $ctx, (string) $order['customer_email']);
+        return EmailQueue::runAudiences([
+            'customer' => fn(): ?bool => $this->sendAudience('confirmed', $ctx, $email),
+        ], $extra);
     }
 
-    private function doOrderCancelled(int $orderId, array $order, $refund): void
+    /** @return array{ok:bool,extra:array<string,mixed>} */
+    private function doOrderCompleted(int $orderId, array $order, array $extra = []): array
+    {
+        $email = trim((string) ($order['customer_email'] ?? ''));
+        if ($email === '') {
+            return ['ok' => true, 'extra' => $extra];
+        }
+        $ctx = $this->buildContext($orderId, $order);
+        return EmailQueue::runAudiences([
+            'customer' => fn(): ?bool => $this->sendAudience('completed', $ctx, $email),
+        ], $extra);
+    }
+
+    /** @return array{ok:bool,extra:array<string,mixed>} */
+    private function doOrderCancelled(int $orderId, array $order, $refund, array $extra = []): array
     {
         $ctx = $this->buildContext($orderId, $order, null, $refund);
-        if (!empty($order['customer_email'])) {
-            $this->sendByType('cancelled', $ctx, (string) $order['customer_email']);
+        return EmailQueue::runAudiences([
+            'customer' => function () use ($order, $ctx): ?bool {
+                $email = trim((string) ($order['customer_email'] ?? ''));
+                if ($email === '') {
+                    return null;
+                }
+                return $this->sendAudience('cancelled', $ctx, $email);
+            },
+            'admin' => fn(): ?bool => $this->sendAudience('admin_cancelled', $ctx, $this->settings->adminRecipients()),
+        ], $extra);
+    }
+
+    /**
+     * @param string|array<int,string> $to
+     */
+    private function sendAudience(string $type, array $ctx, $to): ?bool
+    {
+        $recipients = is_array($to) ? array_values(array_filter($to)) : ($to !== '' ? [(string) $to] : []);
+        if ($recipients === [] || !$this->settings->isTemplateEnabled($type)) {
+            return null;
         }
-        $this->sendByType('admin_cancelled', $ctx, $this->settings->adminRecipients());
+        return $this->sendByType($type, $ctx, $recipients);
     }
 
     /**
@@ -439,12 +503,19 @@ final class OrderEmailService
 
     private function formatItem(array $item): array
     {
+        $rawBookingType = strtolower(trim((string) (
+            $item['item_type']
+            ?? $item['type']
+            ?? $item['booking_type']
+            ?? ''
+        )));
         return [
             'hotel_name'           => (string) ($item['hotel_name'] ?? ''),
             'room_name'            => (string) ($item['room_name']  ?? ''),
             'booking_type'         => $this->labelBookingType((string) ($item['booking_type'] ?? '')),
+            'booking_type_raw'     => $rawBookingType,
             'quantity'             => (int) ($item['quantity'] ?? 1),
-            'unit_label'           => (string) ($item['unit_label'] ?? 'phòng'),
+            'unit_label'           => $this->resolveItemUnitLabel($item),
             'checkin'              => (string) ($item['checkin'] ?? ''),
             'checkout'             => (string) ($item['checkout'] ?? ''),
             'nights'               => (int) ($item['nights'] ?? 0),
@@ -464,6 +535,56 @@ final class OrderEmailService
         ];
     }
 
+    private function resolveItemUnitLabel(array $item): string
+    {
+        $rawType = strtolower(trim((string) (
+            $item['booking_type_raw']
+            ?? $item['item_type']
+            ?? $item['type']
+            ?? $item['booking_type']
+            ?? ''
+        )));
+        if ($rawType === 'phòng') {
+            $rawType = 'room';
+        } elseif (str_starts_with($rawType, 'combo')) {
+            $rawType = 'combo';
+        }
+
+        $unitParam = strtolower(trim((string) ($item['unit'] ?? $item['pricing_unit'] ?? '')));
+        $rawUnit   = trim((string) ($item['unit_label'] ?? ''));
+        $lowerUnit = function_exists('mb_strtolower')
+            ? mb_strtolower($rawUnit, 'UTF-8')
+            : strtolower($rawUnit);
+
+        // Room lines render "đêm" ONLY when the pricing/item unit is explicitly nights.
+        if (in_array($rawType, ['night', 'nights', 'room_night'], true)
+            || in_array($unitParam, ['night', 'nights', 'đêm', 'dem'], true)
+        ) {
+            return $rawUnit !== '' ? $rawUnit : 'đêm';
+        }
+
+        if (in_array($rawType, ['ticket', 'tickets', 've', 'limousine', 'transport'], true)) {
+            return ($rawUnit !== '' && $lowerUnit !== 'đêm' && $lowerUnit !== 'dem') ? $rawUnit : 'vé';
+        }
+
+        if (in_array($rawType, ['day', 'days'], true)) {
+            return ($rawUnit !== '' && $lowerUnit !== 'đêm' && $lowerUnit !== 'dem') ? $rawUnit : 'ngày';
+        }
+
+        if (in_array($rawType, ['package', 'tour'], true)) {
+            return ($rawUnit !== '' && $lowerUnit !== 'đêm' && $lowerUnit !== 'dem') ? $rawUnit : 'gói';
+        }
+
+        if (in_array($rawType, ['surcharge', 'extra'], true)) {
+            return ($rawUnit !== '' && $lowerUnit !== 'đêm' && $lowerUnit !== 'dem') ? $rawUnit : 'suất';
+        }
+
+        if ($rawUnit !== '' && $lowerUnit !== 'đêm' && $lowerUnit !== 'dem') {
+            return $rawUnit;
+        }
+        return 'phòng';
+    }
+
     private function formatChildAges($raw): string
     {
         if (is_array($raw)) {
@@ -481,13 +602,31 @@ final class OrderEmailService
 
     private function buildOrderDescription(array $items, array $order): string
     {
-        $count = count($items);
+        $byUnit = [];
+        foreach ($items as $it) {
+            if (!is_array($it)) {
+                continue;
+            }
+            $qty  = max(1, (int) ($it['quantity'] ?? 1));
+            $unit = $this->resolveItemUnitLabel($it);
+            $byUnit[$unit] = ($byUnit[$unit] ?? 0) + $qty;
+        }
+        if ($byUnit === []) {
+            $qtySummary = '0× phòng';
+        } else {
+            $parts = [];
+            foreach ($byUnit as $unit => $sumQty) {
+                $parts[] = sprintf('%d× %s', $sumQty, $unit);
+            }
+            $qtySummary = implode(' + ', $parts);
+        }
+
         $nights = (int) ($order['nights'] ?? 0);
         $adults = (int) ($order['adults'] ?? 0);
         $children = (int) ($order['children'] ?? 0);
         return sprintf(
-            '%d× phòng — %d đêm — %d người lớn%s',
-            $count,
+            '%s — %d đêm — %d người lớn%s',
+            $qtySummary,
             $nights,
             $adults,
             $children > 0 ? " + {$children} trẻ em" : ''
