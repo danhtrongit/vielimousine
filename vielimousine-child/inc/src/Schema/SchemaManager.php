@@ -7,6 +7,31 @@ final class SchemaManager
 {
     private static bool $ran = false;
 
+    /** Options tracking installed schema versions and one-shot migrations. */
+    public const MIGRATION_OPTIONS = [
+        'vie_schema_versions',
+        'vie_drop_product_code_v1',
+        'vie_backfill_customer_booking_count_v1',
+        'vie_order_draft_columns_v1',
+        'vie_booking_quote_customer_id_v1',
+        'vie_order_booking_quote_id_v1',
+        self::ORDER_BOOKING_QUOTE_BACKFILL_OPTION,
+        'vie_normalize_phones_v1',
+    ];
+
+    /**
+     * One-shot flag: vie_order.booking_quote_id has been backfilled from draft_payload.
+     * OrderRepository::findActiveByBookingQuoteId skips its draft_payload LIKE scan once it is 'done'.
+     */
+    public const ORDER_BOOKING_QUOTE_BACKFILL_OPTION = 'vie_order_booking_quote_id_backfill_v1';
+
+    private const ORDER_BOOKING_QUOTE_BACKFILL_BATCH = 500;
+
+    public static function reset(): void
+    {
+        self::$ran = false;
+    }
+
     private const SCHEMAS = [
         'vie_hotel'           => HotelSchema::class,
         'vie_room'            => RoomSchema::class,
@@ -99,6 +124,9 @@ final class SchemaManager
         self::backfillCustomerBookingCount();
         self::migrateOrderDraftColumns();
         self::migrateBookingQuoteCustomerId();
+        self::migrateOrderBookingQuoteId();
+        self::backfillOrderBookingQuoteId();
+        self::normalizeLegacyPhones();
         self::$ran = true;
     }
 
@@ -251,5 +279,267 @@ final class SchemaManager
             $wpdb->query("ALTER TABLE {$table} ADD KEY idx_customer_id (customer_id)");
         }
         update_option('vie_booking_quote_customer_id_v1', 'done', false);
+    }
+
+    /** Add optional booking_quote_id reference column + index to legacy vie_order tables. */
+    private static function migrateOrderBookingQuoteId(): void
+    {
+        if (get_option('vie_order_booking_quote_id_v1') === 'done') {
+            return;
+        }
+        global $wpdb;
+        if (!is_object($wpdb) || !method_exists($wpdb, 'get_var') || !method_exists($wpdb, 'query')) {
+            return;
+        }
+        $dbName = defined('DB_NAME') ? DB_NAME : '';
+        $table  = $wpdb->prefix . 'vie_order';
+
+        $hasColumn = (int) $wpdb->get_var($wpdb->prepare(
+            "SELECT COUNT(*) FROM information_schema.COLUMNS
+              WHERE TABLE_SCHEMA = %s AND TABLE_NAME = %s AND COLUMN_NAME = 'booking_quote_id'",
+            $dbName,
+            $table
+        ));
+        if ($hasColumn === 0) {
+            $wpdb->query("ALTER TABLE {$table} ADD COLUMN booking_quote_id BIGINT UNSIGNED DEFAULT NULL AFTER coupon_code");
+        }
+
+        $hasIndex = (int) $wpdb->get_var($wpdb->prepare(
+            "SELECT COUNT(*) FROM information_schema.STATISTICS
+              WHERE TABLE_SCHEMA = %s AND TABLE_NAME = %s AND INDEX_NAME = 'idx_booking_quote_id'",
+            $dbName,
+            $table
+        ));
+        if ($hasIndex === 0) {
+            $wpdb->query("ALTER TABLE {$table} ADD KEY idx_booking_quote_id (booking_quote_id)");
+        }
+
+        update_option('vie_order_booking_quote_id_v1', 'done', false);
+    }
+
+    /**
+     * One-shot batched backfill: copy the quote link of legacy orders/drafts that only carry it in
+     * draft_payload (`booking_quote_id` or `quote_id`) into the indexed booking_quote_id column.
+     * JSON is parsed in PHP (no JSON SQL functions). Keyset pagination by id; rows without a valid
+     * link stay NULL and are skipped. Any query error leaves the flag unset so the next request retries,
+     * and until the flag is 'done' OrderRepository keeps its draft_payload LIKE fallback.
+     */
+    private static function backfillOrderBookingQuoteId(): void
+    {
+        if (get_option(self::ORDER_BOOKING_QUOTE_BACKFILL_OPTION) === 'done') {
+            return;
+        }
+        // The column must exist first (added by migrateOrderBookingQuoteId).
+        if (get_option('vie_order_booking_quote_id_v1') !== 'done') {
+            return;
+        }
+        global $wpdb;
+        if (!is_object($wpdb)
+            || !method_exists($wpdb, 'get_results')
+            || !method_exists($wpdb, 'query')
+            || !method_exists($wpdb, 'prepare')
+        ) {
+            return;
+        }
+
+        $table       = $wpdb->prefix . 'vie_order';
+        $outputMode  = defined('ARRAY_A') ? ARRAY_A : 'ARRAY_A';
+        $batch       = self::ORDER_BOOKING_QUOTE_BACKFILL_BATCH;
+        $hasSuppress = method_exists($wpdb, 'suppress_errors');
+        $previous    = $hasSuppress ? $wpdb->suppress_errors(true) : false;
+
+        try {
+            $lastId = 0;
+            do {
+                $wpdb->last_error = '';
+                $rows = $wpdb->get_results($wpdb->prepare(
+                    "SELECT id, draft_payload FROM {$table}
+                      WHERE booking_quote_id IS NULL AND id > %d
+                        AND draft_payload LIKE %s
+                      ORDER BY id ASC LIMIT %d",
+                    $lastId,
+                    '%quote_id%',
+                    $batch
+                ), $outputMode);
+                if (!is_array($rows) || (string) ($wpdb->last_error ?? '') !== '') {
+                    throw new \RuntimeException((string) (($wpdb->last_error ?? '') ?: 'select failed'));
+                }
+
+                $batchStart = $lastId;
+                foreach ($rows as $row) {
+                    $id = (int) ($row['id'] ?? 0);
+                    if ($id > $lastId) {
+                        $lastId = $id;
+                    }
+                    $quoteId = self::draftPayloadQuoteId($row['draft_payload'] ?? null);
+                    if ($id <= 0 || $quoteId === null) {
+                        continue;
+                    }
+                    $wpdb->last_error = '';
+                    $updated = $wpdb->query($wpdb->prepare(
+                        "UPDATE {$table} SET booking_quote_id = %d WHERE id = %d AND booking_quote_id IS NULL",
+                        $quoteId,
+                        $id
+                    ));
+                    if ($updated === false || (string) ($wpdb->last_error ?? '') !== '') {
+                        throw new \RuntimeException(sprintf(
+                            'update of order #%d failed: %s',
+                            $id,
+                            (string) (($wpdb->last_error ?? '') ?: 'unknown error')
+                        ));
+                    }
+                }
+                if ($rows !== [] && $lastId <= $batchStart) {
+                    throw new \RuntimeException('keyset pagination did not advance');
+                }
+            } while (count($rows) === $batch);
+
+            update_option(self::ORDER_BOOKING_QUOTE_BACKFILL_OPTION, 'done', false);
+        } catch (\Throwable $e) {
+            error_log('[vie] backfill vie_order.booking_quote_id failed: ' . $e->getMessage());
+        } finally {
+            if ($hasSuppress) {
+                $wpdb->suppress_errors($previous);
+            }
+        }
+    }
+
+    /** Positive quote id stored at the top level of a draft_payload JSON, else null. */
+    private static function draftPayloadQuoteId(mixed $raw): ?int
+    {
+        $payload = is_string($raw) && $raw !== '' ? json_decode($raw, true) : $raw;
+        if (!is_array($payload)) {
+            return null;
+        }
+        foreach (['booking_quote_id', 'quote_id'] as $key) {
+            $value = $payload[$key] ?? null;
+            if (is_int($value) && $value > 0) {
+                return $value;
+            }
+            if (is_string($value) && ctype_digit($value) && (int) $value > 0) {
+                return (int) $value;
+            }
+        }
+        return null;
+    }
+
+    /**
+     * One-shot idempotent migration: chuẩn hoá SĐT cũ (84xxx / +84xxx / có khoảng trắng)
+     * trong `vie_customer.phone` và `vie_order.customer_phone` về dạng chuẩn (0xxx).
+     * Không tự gộp bản ghi trùng: nếu SĐT chuẩn hoá trùng với một khách hàng khác đã có,
+     * giữ nguyên bản ghi và ghi log để quản trị viên xử lý thủ công.
+     */
+    private static function normalizeLegacyPhones(): void
+    {
+        if (get_option('vie_normalize_phones_v1') === 'done') {
+            return;
+        }
+        global $wpdb;
+        if (!is_object($wpdb) || !method_exists($wpdb, 'get_results') || !method_exists($wpdb, 'query')) {
+            return;
+        }
+
+        $outputMode = defined('ARRAY_A') ? ARRAY_A : 'ARRAY_A';
+
+        try {
+            $customerTable = $wpdb->prefix . 'vie_customer';
+            $customers = $wpdb->get_results("SELECT id, phone FROM {$customerTable} ORDER BY id ASC", $outputMode);
+            if (!is_array($customers) && (string) ($wpdb->last_error ?? '') !== '') {
+                throw new \RuntimeException((string) $wpdb->last_error);
+            }
+
+            $occupied = [];
+            foreach ($customers ?: [] as $row) {
+                $raw = (string) ($row['phone'] ?? '');
+                if ($raw !== '' && !isset($occupied[$raw])) {
+                    $occupied[$raw] = (int) $row['id'];
+                }
+            }
+
+            foreach ($customers ?: [] as $row) {
+                $id   = (int) ($row['id'] ?? 0);
+                $raw  = (string) ($row['phone'] ?? '');
+                $norm = \Vie\Repository\CustomerRepository::normalizePhone($raw);
+
+                if ($id <= 0 || $raw === '' || $norm === '' || $norm === $raw) {
+                    continue;
+                }
+
+                if (isset($occupied[$norm]) && $occupied[$norm] !== $id) {
+                    error_log(sprintf(
+                        '[vie] Duplicate normalized customer phone skipped (no auto-merge): customer #%d (%s -> %s) conflicts with customer #%d',
+                        $id,
+                        $raw,
+                        $norm,
+                        $occupied[$norm]
+                    ));
+                    continue;
+                }
+
+                $updated = $wpdb->query($wpdb->prepare(
+                    "UPDATE {$customerTable} SET phone = %s WHERE id = %d",
+                    $norm,
+                    $id
+                ));
+                if ($updated === false) {
+                    error_log(sprintf(
+                        '[vie] Failed to normalize customer #%d phone (%s -> %s): %s',
+                        $id,
+                        $raw,
+                        $norm,
+                        (string) ($wpdb->last_error ?? 'unknown error')
+                    ));
+                    continue;
+                }
+
+                if (($occupied[$raw] ?? null) === $id) {
+                    unset($occupied[$raw]);
+                }
+                $occupied[$norm] = $id;
+            }
+
+            $orderTable = $wpdb->prefix . 'vie_order';
+            // Only rows that can differ from canonical form (avoid loading every order on large tables).
+            $orders = $wpdb->get_results(
+                "SELECT id, customer_phone FROM {$orderTable}
+                  WHERE customer_phone LIKE '+%' OR customer_phone LIKE '84%' OR customer_phone LIKE '% %'
+                     OR customer_phone LIKE '%-%' OR customer_phone LIKE '%.%' OR customer_phone LIKE '%(%'
+                  ORDER BY id ASC",
+                $outputMode
+            );
+            if (!is_array($orders) && (string) ($wpdb->last_error ?? '') !== '') {
+                throw new \RuntimeException((string) $wpdb->last_error);
+            }
+
+            foreach ($orders ?: [] as $row) {
+                $id  = (int) ($row['id'] ?? 0);
+                $raw = (string) ($row['customer_phone'] ?? '');
+                if ($id <= 0 || $raw === '') {
+                    continue;
+                }
+                $norm = \Vie\Repository\CustomerRepository::normalizePhone($raw);
+                if ($norm === '' || $norm === $raw) {
+                    continue;
+                }
+                $updated = $wpdb->query($wpdb->prepare(
+                    "UPDATE {$orderTable} SET customer_phone = %s WHERE id = %d",
+                    $norm,
+                    $id
+                ));
+                if ($updated === false) {
+                    error_log(sprintf(
+                        '[vie] Failed to normalize order #%d customer_phone (%s -> %s): %s',
+                        $id,
+                        $raw,
+                        $norm,
+                        (string) ($wpdb->last_error ?? 'unknown error')
+                    ));
+                }
+            }
+
+            update_option('vie_normalize_phones_v1', 'done', false);
+        } catch (\Throwable $e) {
+            error_log('[vie] normalizeLegacyPhones failed: ' . $e->getMessage());
+        }
     }
 }

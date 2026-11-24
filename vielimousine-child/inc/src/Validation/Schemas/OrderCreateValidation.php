@@ -14,7 +14,7 @@ final class OrderCreateValidation
             'customer.email'        => 'nullable|email',
             'customer.vat'          => 'nullable|array',
             'source'                => 'required|string|max:50',
-            'sales_user_id'         => 'nullable|int',
+            'sales_user_id'         => 'nullable|int|min:1',
             'customer_note'         => 'nullable|string',
             'pickup'                => 'nullable|array',
             'dropoff'               => 'nullable|array',
@@ -27,6 +27,9 @@ final class OrderCreateValidation
             'items.*.child_ages'    => 'nullable|array|max_items:10',
             'items.*.user_rooms'    => 'nullable|int|min:0|max:10',
             'coupon_code'           => 'nullable|string|max:50',
+            'manual_discount'       => 'nullable|int|min:0',
+            'booking_quote_id'      => 'nullable|int|min:1',
+            'draft_id'              => 'nullable|int|min:1',
             'voucher_code'          => 'nullable|string|max:100',
             'payment_method'        => 'nullable|string|max:30',
         ];
@@ -78,6 +81,10 @@ final class OrderCreateValidation
                     }
                 }
             }
+        }
+
+        if (array_key_exists('sales_user_id', $data)) {
+            $errors = array_merge($errors, OrderValidation::validateSalesUserId($data['sales_user_id']));
         }
 
         return $errors;

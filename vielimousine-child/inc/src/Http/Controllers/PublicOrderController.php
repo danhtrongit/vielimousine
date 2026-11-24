@@ -12,6 +12,7 @@ use Vie\Service\Coupon\CouponException;
 use Vie\Service\Order\OrderService;
 use Vie\Service\Order\RequiresQuoteException;
 use Vie\Service\Order\StockUnavailableException;
+use Vie\Support\ClientIp;
 use Vie\Support\ResponseEnvelope;
 use Vie\Support\Validator;
 use Vie\Validation\Schemas\PublicOrderValidation;
@@ -19,19 +20,12 @@ use Vie\Validation\Schemas\PublicOrderValidation;
 final class PublicOrderController
 {
     private const RATE_LIMIT_MAX    = 5;
-    private const RATE_LIMIT_WINDOW = 5 * MINUTE_IN_SECONDS;
+    private const RATE_LIMIT_WINDOW = 300;
 
     public static function create(\WP_REST_Request $request): \WP_REST_Response
     {
-        $ip = $_SERVER['REMOTE_ADDR'] ?? 'unknown';
-        if (self::rateLimitExceeded($ip)) {
-            return ResponseEnvelope::error([
-                [
-                    'code'    => 'rate_limited',
-                    'field'   => null,
-                    'message' => 'Quá nhiều yêu cầu. Vui lòng thử lại sau 5 phút.',
-                ],
-            ], 429);
+        if ($denied = RateLimiter::check('public_order_create', self::RATE_LIMIT_MAX, self::RATE_LIMIT_WINDOW)) {
+            return $denied;
         }
 
         $data = $request->get_json_params() ?? [];
@@ -58,12 +52,13 @@ final class PublicOrderController
         $clean['payment_method'] = 'bank_transfer';
 
         $idemKey = $request->get_header('X-Idempotency-Key');
+        $ip      = ClientIp::clientIp() ?: null;
         $ua      = $_SERVER['HTTP_USER_AGENT'] ?? null;
 
         try {
             $req      = OrderRequest::fromArray($clean, $idemKey, $ip, $ua);
             $orderSvc = Container::get(OrderService::class);
-            $detail   = $orderSvc->create($req);
+            $detail   = $orderSvc->create($req, true, false);
 
             return ResponseEnvelope::success(self::publicView($detail), [], 201);
         } catch (StockUnavailableException $e) {
@@ -101,6 +96,9 @@ final class PublicOrderController
         }
 
         $data  = $request->get_json_params() ?? [];
+        if (!is_array($data)) {
+            $data = [];
+        }
         $code  = trim((string) ($data['code'] ?? ''));
         $phone = CustomerRepository::normalizePhone(trim((string) ($data['phone'] ?? '')));
 
@@ -110,13 +108,21 @@ final class PublicOrderController
             ], 422);
         }
 
-        $orderRepo = Container::get(OrderRepository::class);
-        $order     = $orderRepo->findByCode($code);
-        if ($order === null || $order['customer_phone'] !== $phone) {
+        $orderRepo   = Container::get(OrderRepository::class);
+        $order       = $orderRepo->findByCode($code);
+        $storedPhone = $order !== null
+            ? CustomerRepository::normalizePhone((string) ($order['customer_phone'] ?? ''))
+            : '';
+        if ($order === null || $storedPhone === '' || $storedPhone !== $phone) {
             return ResponseEnvelope::notFound('Đơn hàng');
         }
 
-        if (($order['payment_status'] ?? '') === 'paid' || ($order['status'] ?? '') === 'cancelled') {
+        $allowedStatuses        = ['pending', 'confirmed'];
+        $blockedPaymentStatuses = ['paid', 'refunded'];
+        if (
+            !in_array((string) ($order['status'] ?? ''), $allowedStatuses, true)
+            || in_array((string) ($order['payment_status'] ?? ''), $blockedPaymentStatuses, true)
+        ) {
             return ResponseEnvelope::error([
                 ['code' => 'invalid_state', 'field' => null, 'message' => 'Đơn không ở trạng thái cần thanh toán.'],
             ], 409);
@@ -138,17 +144,6 @@ final class PublicOrderController
         }
 
         return ResponseEnvelope::success(['amount' => $amount, 'purpose' => 'balance', 'transfer' => $transfer]);
-    }
-
-    private static function rateLimitExceeded(string $ip): bool
-    {
-        $key   = 'vie_public_order_rl_' . md5($ip);
-        $count = (int) get_transient($key);
-        if ($count >= self::RATE_LIMIT_MAX) {
-            return true;
-        }
-        set_transient($key, $count + 1, self::RATE_LIMIT_WINDOW);
-        return false;
     }
 
     /**

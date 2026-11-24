@@ -22,8 +22,8 @@ final class CustomerValidation
     public static function updateRules(int $id): array
     {
         return [
-            'phone'            => 'nullable|phone|unique:vie_customer,phone,' . $id,
-            'name'             => 'nullable|string|max:255',
+            'phone'            => 'phone|unique:vie_customer,phone,' . $id,
+            'name'             => 'string|min:1|max:255',
             'email'            => 'nullable|email',
             'note'             => 'nullable|string',
             'vat_company_name' => 'nullable|string|max:255',

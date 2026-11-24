@@ -17,15 +17,38 @@ final class OrderDraftService
     /**
      * Lưu một đơn nháp mới (status='draft'). Không trừ kho, không sinh mã,
      * không ghi coupon, không gửi email — chỉ persist state + cột preview.
+     * Nếu gắn với `booking_quote_id` đã có đơn/nháp chưa hủy → ném 409 DuplicateBookingQuoteOrderException.
      */
-    public function save(array $data, int $userId): array
+    public function save(array $data, int $userId, ?int $salesUserId = null): array
     {
-        $row = $this->buildRow($data);
+        $quoteId = self::extractBookingQuoteId($data);
+        if ($quoteId !== null) {
+            $existing = $this->orderRepo->findActiveByBookingQuoteId($quoteId);
+            if ($existing !== null) {
+                throw new DuplicateBookingQuoteOrderException($quoteId, (int) $existing['id']);
+            }
+        }
+
+        $row = $this->buildRow($data, $quoteId);
         $row['status']        = 'draft';
-        $row['sales_user_id'] = $userId ?: null;
+        $row['sales_user_id'] = $salesUserId ?? ($userId ?: null);
         $row['created_by']    = $userId ?: null;
 
-        $order = $this->orderRepo->create($row);
+        global $wpdb;
+        $wpdb->query('START TRANSACTION');
+        try {
+            if ($quoteId !== null) {
+                $lockedExisting = $this->orderRepo->findActiveByBookingQuoteId($quoteId, null, true);
+                if ($lockedExisting !== null) {
+                    throw new DuplicateBookingQuoteOrderException($quoteId, (int) $lockedExisting['id']);
+                }
+            }
+            $order = $this->orderRepo->create($row);
+            $wpdb->query('COMMIT');
+        } catch (\Throwable $e) {
+            $wpdb->query('ROLLBACK');
+            throw $e;
+        }
 
         $this->activityRepo->create([
             'actor_user_id' => $userId,
@@ -33,7 +56,7 @@ final class OrderDraftService
             'entity_id'     => (int) $order['id'],
             'action'        => 'draft_save',
             'before_json'   => null,
-            'after_json'    => ['status' => 'draft'],
+            'after_json'    => ['status' => 'draft', 'booking_quote_id' => $quoteId],
             'ip'            => $_SERVER['REMOTE_ADDR']     ?? null,
             'user_agent'    => $_SERVER['HTTP_USER_AGENT'] ?? null,
         ]);
@@ -44,12 +67,19 @@ final class OrderDraftService
     /** Cập nhật nháp đang có; chỉ cho phép khi status vẫn là 'draft'. */
     public function update(int $id, array $data, int $userId): array
     {
-        // Ownership (sales_user_id/created_by) is set once at save() and NEVER
-        // reassigned on edit — tránh quản lý sửa nháp rồi vô tình "chiếm" nháp của sale.
-        // Lưu ý: update là FULL-REPLACE các cột preview — frontend luôn gửi nguyên
-        // state wizard mỗi lần lưu, nên nháp phản ánh đúng wizard (kể cả field đã xóa).
-        $this->assertDraft($id);
-        $this->orderRepo->update($id, $this->buildRow($data));
+        $existingDraft = $this->assertDraft($id);
+        $quoteId = self::extractBookingQuoteId($data);
+        if ($quoteId === null && !empty($existingDraft['booking_quote_id'])) {
+            $quoteId = (int) $existingDraft['booking_quote_id'];
+        }
+        if ($quoteId !== null) {
+            $conflict = $this->orderRepo->findActiveByBookingQuoteId($quoteId, $id);
+            if ($conflict !== null) {
+                throw new DuplicateBookingQuoteOrderException($quoteId, (int) $conflict['id']);
+            }
+        }
+
+        $this->orderRepo->update($id, $this->buildRow($data, $quoteId));
         return $this->orderRepo->findOrFail($id);
     }
 
@@ -75,10 +105,26 @@ final class OrderDraftService
         return $existing;
     }
 
-    /** Map payload từ wizard sang các cột preview + draft_payload JSON. */
-    private function buildRow(array $data): array
+    public static function extractBookingQuoteId(array $data): ?int
     {
-        return [
+        if (isset($data['booking_quote_id']) && (int) $data['booking_quote_id'] > 0) {
+            return (int) $data['booking_quote_id'];
+        }
+        $payload = is_array($data['draft_payload'] ?? null) ? $data['draft_payload'] : [];
+        $candidate = $payload['booking_quote_id']
+            ?? $payload['quote_id']
+            ?? ($payload['wizard']['booking_quote_id'] ?? $payload['wizard']['quote_id'] ?? null);
+        if ($candidate !== null && (int) $candidate > 0) {
+            return (int) $candidate;
+        }
+        return null;
+    }
+
+    /** Map payload từ wizard sang các cột preview + draft_payload JSON. */
+    private function buildRow(array $data, ?int $quoteId = null): array
+    {
+        $row = [
+            'customer_id'    => isset($data['customer_id']) && (int) $data['customer_id'] > 0 ? (int) $data['customer_id'] : null,
             'customer_phone' => (string) ($data['customer_phone'] ?? ''),
             'customer_name'  => (string) ($data['customer_name'] ?? ''),
             'customer_email' => $data['customer_email'] ?? null,
@@ -96,5 +142,11 @@ final class OrderDraftService
             'total'          => isset($data['total'])    ? (int) $data['total']    : 0,
             'draft_payload'  => $data['draft_payload'] ?? null,
         ];
+
+        if ($quoteId !== null && $quoteId > 0) {
+            $row['booking_quote_id'] = $quoteId;
+        }
+
+        return $row;
     }
 }

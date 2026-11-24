@@ -12,7 +12,8 @@ final class OrderDraftValidation
     public static function rules(): array
     {
         return [
-            'customer_phone' => 'nullable|string|max:50',
+            'customer_id'      => 'nullable|int|min:1',
+            'customer_phone'   => 'nullable|string|max:50',
             'customer_name'  => 'nullable|string|max:255',
             'customer_email' => 'nullable|email',
             'source'         => 'nullable|string|max:50',
@@ -24,10 +25,11 @@ final class OrderDraftValidation
             'adults'         => 'nullable|int|min:0|max:20',
             'children'       => 'nullable|int|min:0',
             'child_ages'     => 'nullable|array|max_items:10',
-            'subtotal'       => 'nullable|float|min:0',
-            'discount'       => 'nullable|float|min:0',
-            'total'          => 'nullable|float|min:0',
-            'draft_payload'  => 'nullable|array',
+            'subtotal'         => 'nullable|float|min:0',
+            'discount'         => 'nullable|float|min:0',
+            'total'            => 'nullable|float|min:0',
+            'booking_quote_id' => 'nullable|int|min:1',
+            'draft_payload'    => 'nullable|array',
         ];
     }
 }

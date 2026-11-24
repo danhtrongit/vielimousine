@@ -4,24 +4,31 @@ declare(strict_types=1);
 namespace Vie\Service\Order;
 
 use Vie\DTO\OrderRequest;
+use Vie\DTO\PaymentRequest;
 use Vie\DTO\QuoteRequest;
 use Vie\Repository\ActivityLogRepository;
+use Vie\Repository\BookingQuotePaymentRepository;
+use Vie\Repository\BookingQuoteRepository;
 use Vie\Repository\CustomerRepository;
+use Vie\Repository\HotelRepository;
 use Vie\Repository\OrderItemRepository;
 use Vie\Repository\OrderRepository;
 use Vie\Repository\PaymentLogRepository;
 use Vie\Repository\RoomPriceRepository;
-use Vie\Repository\HotelRepository;
 use Vie\Repository\RoomRepository;
-use Vie\DTO\PaymentRequest;
+use Vie\Service\Coupon\CouponException;
 use Vie\Service\Coupon\CouponService;
 use Vie\Service\HookRegistry;
+use Vie\Service\Payment\IdempotencyConflictException;
+use Vie\Service\Payment\OrderNotPayableException;
 use Vie\Service\Payment\PaymentLedger;
 use Vie\Service\Pricing\PriceCalculator;
 use Vie\Support\Money;
 
 final class OrderService
 {
+    private const ACTIVE_QUOTE_SYNC_STATUSES = ['pending', 'confirmed', 'completed'];
+
     public function __construct(
         private readonly OrderRepository $orderRepo,
         private readonly OrderItemRepository $itemRepo,
@@ -36,16 +43,72 @@ final class OrderService
         private readonly OrderCodeGenerator $codeGen,
         private readonly OrderStateMachine $stateMachine,
         private readonly PaymentLedger $paymentLedger,
+        private readonly ?BookingQuotePaymentRepository $quotePaymentRepo = null,
+        private readonly ?BookingQuoteRepository $quoteRepo = null,
     ) {
     }
 
-    public function create(OrderRequest $req): array
-    {
+    /**
+     * Tạo đơn hàng mới.
+     *
+     * Hỗ trợ đồng thời mọi quy ước gọi (positional, options array, named arguments camelCase/snake_case):
+     * - `$enforceActive` (`options['enforce_active']` / bool tham số thứ 2): `true` cho luồng public.
+     * - `$isStaff` (`options['is_staff']`): `true` cho kênh nhân viên, `false` cho checkout public.
+     * - `$manualDiscount` (`options['manual_discount']` / `manual_discount`): giảm giá thủ công VND >= 0
+     *   (CHỈ cho phép trên luồng nhân viên; áp dụng sau mã giảm giá, tổng đơn không bao giờ < 0).
+     * - `$bookingQuoteId` (`options['booking_quote_id']` / `booking_quote_id`): liên kết báo giá gốc
+     *   (CHỈ cho phép trên luồng nhân viên; chặn tạo trùng đơn/nháp chưa hủy với mã lỗi 409).
+     * - `$draftId` (`options['draft_id']` / `draft_id`): ID đơn nháp đang chuyển thành đơn thật (nếu có).
+     */
+    public function create(
+        OrderRequest $req,
+        bool|array|null $options = null,
+        ?bool $isStaff = null,
+        int $manualDiscount = 0,
+        ?int $bookingQuoteId = null,
+        ?int $draftId = null,
+        mixed ...$extra,
+    ): array {
+        $parsed = $this->resolveCreateOptions($req, $options, $isStaff, $manualDiscount, $bookingQuoteId, $draftId, $extra);
+        $resolvedEnforceActive  = $parsed['enforce_active'];
+        $resolvedIsStaff        = $parsed['is_staff'];
+        $resolvedManualDiscount = $parsed['manual_discount'];
+        $resolvedBookingQuoteId = $parsed['booking_quote_id'];
+        $resolvedDraftId        = $parsed['draft_id'];
+        $resolvedQuoteMeta      = $parsed['quote_meta'];
+
+        if ($resolvedManualDiscount < 0) {
+            throw new OrderException('Giảm giá thủ công không được nhỏ hơn 0');
+        }
+        if ($resolvedBookingQuoteId !== null && $resolvedBookingQuoteId <= 0) {
+            throw new OrderException('Mã báo giá liên kết không hợp lệ');
+        }
+        if (!$resolvedIsStaff && ($resolvedManualDiscount > 0 || $resolvedBookingQuoteId !== null)) {
+            throw new OrderException('Chỉ nhân viên mới được áp dụng giảm giá thủ công hoặc liên kết báo giá');
+        }
+        // NEW-6: giảm giá thủ công chỉ hợp lệ khi đơn gắn với một báo giá hợp lệ, và không vượt
+        // quá giảm giá đã chốt trên chính báo giá đó (đọc từ DB, không tin số client gửi lên).
+        if ($resolvedManualDiscount > 0 && $resolvedBookingQuoteId === null) {
+            throw new OrderException('Giảm giá thủ công chỉ áp dụng cho đơn tạo từ báo giá');
+        }
+        if ($resolvedBookingQuoteId !== null) {
+            $linkedQuote = $this->loadLinkableQuote($resolvedBookingQuoteId, false);
+            $resolvedManualDiscount = min($resolvedManualDiscount, max(0, (int) ($linkedQuote['discount'] ?? 0)));
+        }
+
         // 1. Idempotency check (before TX)
         if ($req->idempotencyKey !== null) {
             $existing = $this->orderRepo->findByIdempotencyKey($req->idempotencyKey);
             if ($existing !== null) {
                 return $this->buildDetail((int) $existing['id']);
+            }
+        }
+
+        // 1b. Pre-check duplicate order/draft for booking_quote_id (fast 409 before pricing/locks)
+        if ($resolvedBookingQuoteId !== null) {
+            $existingForQuote = $this->orderRepo->findActiveByBookingQuoteId($resolvedBookingQuoteId, $resolvedDraftId);
+            if ($existingForQuote !== null) {
+                throw new DuplicateBookingQuoteOrderException($resolvedBookingQuoteId, (int) $existingForQuote['id']);
             }
         }
 
@@ -62,7 +125,7 @@ final class OrderService
                 'user_rooms'   => (int) ($itemInput['user_rooms'] ?? 0),
                 'booking_type' => (string) ($itemInput['booking_type'] ?? 'room'),
             ]);
-            $breakdown = $this->priceCalc->quote($qr);
+            $breakdown = $this->priceCalc->quote($qr, false, $resolvedEnforceActive);
 
             if ($breakdown->requiresQuote) {
                 throw new RequiresQuoteException(
@@ -71,10 +134,13 @@ final class OrderService
                 );
             }
 
+            $room = $this->roomRepo->findOrFail($qr->roomId);
+
             $itemQuotes[] = [
                 'request'   => $qr,
                 'breakdown' => $breakdown,
                 'input'     => $itemInput,
+                'room'      => $room,
             ];
             $subtotal += $breakdown->subtotal;
         }
@@ -83,38 +149,106 @@ final class OrderService
             throw new OrderException('Đơn hàng phải có ít nhất 1 sản phẩm');
         }
 
-        // 3. Coupon validation
-        $couponData    = null;
-        $totalDiscount = 0;
+        $normEmail   = CouponService::normalizeEmail(isset($req->customer['email']) ? (string) $req->customer['email'] : null);
+        $emailOrNull = $normEmail !== '' ? $normEmail : null;
+
+        // 3. Multi-item coupon validation & per-eligible-item proration (ORD-11, PRC-2, PRC-3)
+        $couponData         = null;
+        $couponDiscount     = 0;
+        $couponLineDiscount = array_fill(0, count($itemQuotes), 0);
+
         if ($req->couponCode !== null) {
-            $first         = $itemQuotes[0];
-            $hotelId       = (int) $this->roomRepo->findOrFail($first['request']->roomId)['hotel_id'];
-            $bookingType   = $first['request']->bookingType;
-            $couponResult  = $this->couponService->validate(
+            $itemsContext = [];
+            foreach ($itemQuotes as $iq) {
+                $itemsContext[] = [
+                    'hotel_id'     => (int) $iq['room']['hotel_id'],
+                    'room_id'      => $iq['request']->roomId,
+                    'booking_type' => $iq['request']->bookingType,
+                    'subtotal'     => $iq['breakdown']->subtotal,
+                ];
+            }
+
+            $couponResult = $this->couponService->evaluateForOrder(
                 $req->couponCode,
                 $subtotal,
-                $hotelId,
-                $first['request']->roomId,
-                $bookingType,
-                $req->customer['email'] ?? null,
+                $itemsContext,
+                $emailOrNull,
+                $resolvedIsStaff,
             );
             if (!$couponResult['valid']) {
-                throw new \Vie\Service\Coupon\CouponException($couponResult['messages']);
+                throw new CouponException($couponResult['messages']);
             }
-            $couponData    = $couponResult['coupon'];
-            $totalDiscount = (int) $couponResult['discount'];
+
+            $couponData       = $couponResult['coupon'];
+            $eligibleIndices  = $couponResult['eligible_indices'];
+            $eligibleSubtotal = (int) $couponResult['eligible_subtotal'];
+            $couponDiscount   = min($eligibleSubtotal, Money::roundVND((int) $couponResult['discount']));
+
+            if ($couponDiscount > 0 && $eligibleIndices !== [] && $eligibleSubtotal > 0) {
+                $remCoupon    = $couponDiscount;
+                $lastEligible = $eligibleIndices[count($eligibleIndices) - 1];
+                foreach ($eligibleIndices as $eIdx) {
+                    $itemSub = $itemQuotes[$eIdx]['breakdown']->subtotal;
+                    if ($eIdx === $lastEligible) {
+                        $share = min($itemSub, $remCoupon);
+                    } else {
+                        $share = min($itemSub, (int) floor($couponDiscount * $itemSub / $eligibleSubtotal));
+                    }
+                    $couponLineDiscount[$eIdx] = $share;
+                    $remCoupon -= $share;
+                }
+            }
         }
 
-        $total = Money::roundVND(max(0, $subtotal - $totalDiscount));
+        // 3b. Manual discount applied AFTER coupon (BQ handoff contract), total never < 0, consistent with line_discount & reports
+        $postCouponSubtotal = max(0, $subtotal - $couponDiscount);
+        $rawManualDiscount  = min($resolvedManualDiscount, $postCouponSubtotal);
+        $total              = Money::roundVND(max(0, $postCouponSubtotal - $rawManualDiscount));
+        $effectiveManual    = max(0, $postCouponSubtotal - $total);
+        $totalDiscount      = $couponDiscount + $effectiveManual;
+
+        $manualLineDiscount = array_fill(0, count($itemQuotes), 0);
+        if ($effectiveManual > 0 && $postCouponSubtotal > 0) {
+            $positiveIndices = [];
+            foreach ($itemQuotes as $idx => $iq) {
+                if (($iq['breakdown']->subtotal - $couponLineDiscount[$idx]) > 0) {
+                    $positiveIndices[] = $idx;
+                }
+            }
+            if ($positiveIndices !== []) {
+                $remManual    = $effectiveManual;
+                $lastPositive = $positiveIndices[count($positiveIndices) - 1];
+                foreach ($positiveIndices as $pIdx) {
+                    $remItem = $itemQuotes[$pIdx]['breakdown']->subtotal - $couponLineDiscount[$pIdx];
+                    if ($pIdx === $lastPositive) {
+                        $share = min($remItem, $remManual);
+                    } else {
+                        $share = min($remItem, (int) floor($effectiveManual * $remItem / $postCouponSubtotal));
+                    }
+                    $manualLineDiscount[$pIdx] = $share;
+                    $remManual -= $share;
+                }
+            }
+        }
 
         global $wpdb;
 
         $wpdb->query('START TRANSACTION');
 
         try {
-            // 4. Stock hold (FOR UPDATE)
-            $stockTargets    = $this->collectStockTargets($itemQuotes);
-            $unavailable     = $this->checkAndLockStock($stockTargets);
+            // 4. NEW-7: khoá đúng dòng báo giá (FOR UPDATE theo PK) để tuần tự hoá việc chuyển báo giá
+            // thành đơn, rồi kiểm tra trùng bằng đọc thường (không khoá bảng vie_order).
+            if ($resolvedBookingQuoteId !== null) {
+                $this->loadLinkableQuote($resolvedBookingQuoteId, true);
+                $lockedForQuote = $this->orderRepo->findActiveByBookingQuoteId($resolvedBookingQuoteId, $resolvedDraftId, true);
+                if ($lockedForQuote !== null) {
+                    throw new DuplicateBookingQuoteOrderException($resolvedBookingQuoteId, (int) $lockedForQuote['id']);
+                }
+            }
+
+            // 4b. Stock hold (FOR UPDATE)
+            $stockTargets = $this->collectStockTargets($itemQuotes);
+            $unavailable  = $this->checkAndLockStock($stockTargets);
             if ($unavailable !== []) {
                 throw new StockUnavailableException($unavailable, 'Hết phòng các ngày: ' . implode(', ', $unavailable));
             }
@@ -126,18 +260,18 @@ final class OrderService
             $customer = $this->customerRepo->findOrCreateByPhone(
                 (string) ($req->customer['phone'] ?? ''),
                 [
-                    'name'  => $req->customer['name']  ?? '',
-                    'email' => $req->customer['email'] ?? null,
+                    'name'  => $req->customer['name'] ?? '',
+                    'email' => $emailOrNull,
                 ]
             );
 
             // 7. Build order header
-            $firstQ      = $itemQuotes[0];
-            $firstReq    = $firstQ['request'];
-            $checkinMin  = $firstReq->checkin;
-            $checkoutMax = $firstReq->checkout;
-            $totalAdults = 0;
-            $totalChild  = 0;
+            $firstQ       = $itemQuotes[0];
+            $firstReq     = $firstQ['request'];
+            $checkinMin   = $firstReq->checkin;
+            $checkoutMax  = $firstReq->checkout;
+            $totalAdults  = 0;
+            $totalChild   = 0;
             $childAgesAll = [];
             foreach ($itemQuotes as $iq) {
                 /** @var QuoteRequest $r */
@@ -154,72 +288,83 @@ final class OrderService
             $code = $this->codeGen->next();
 
             $orderData = [
-                'code'                  => $code,
-                'idempotency_key'       => $req->idempotencyKey,
-                'customer_id'           => (int) $customer['id'],
-                'customer_phone'        => (string) $customer['phone'],
-                'customer_name'         => (string) ($req->customer['name'] ?? $customer['name'] ?? ''),
-                'customer_email'        => $req->customer['email'] ?? ($customer['email'] ?? null),
-                'customer_vat'          => $req->customer['vat'] ?? null,
-                // Nếu client không truyền (vd tạo đơn từ admin wizard), mặc định
-                // dùng user đang đăng nhập làm sales — khớp expectation "ai tạo
-                // là người bán" cho mọi báo cáo.
-                'sales_user_id'         => $req->salesUserId ?? (get_current_user_id() ?: null),
-                'source'                => $req->source,
-                'checkin'               => $checkinMin,
-                'checkout'              => $checkoutMax,
-                'nights'                => $nights,
-                'adults'                => $totalAdults,
-                'children'              => $totalChild,
-                'child_ages'            => $childAgesAll,
-                'customer_note'         => $req->customerNote,
-                'pickup'                => $req->pickup,
-                'dropoff'               => $req->dropoff,
-                'subtotal'              => $subtotal,
-                'discount'              => $totalDiscount,
-                'tax'                   => 0,
-                'total'                 => $total,
-                'cost_total'            => 0,
-                'profit_total'          => $total,
-                'currency'              => 'VND',
-                'coupon_id'             => $couponData !== null ? (int) $couponData['id'] : null,
-                'coupon_code'           => $couponData !== null ? (string) $couponData['code'] : null,
-                // Đơn 0đ (mã giảm 100%) không có gì để thu → paid ngay, không đẩy sang cổng.
-                'payment_status'        => $this->derivePaymentStatus(0, $total),
-                'paid_amount'           => 0,
-                'paid_at'               => $total <= 0 ? current_time('mysql') : null,
-                'partner_payment_status'=> 'not_created',
-                'voucher_code'          => $req->voucherCode,
-                'status'                => 'pending',
-                'created_by'            => get_current_user_id() ?: null,
-                'ip'                    => $req->ip,
-                'user_agent'            => $req->userAgent,
+                'code'                   => $code,
+                'idempotency_key'        => $req->idempotencyKey,
+                'customer_id'            => (int) $customer['id'],
+                'customer_phone'         => CustomerRepository::normalizePhone((string) $customer['phone']),
+                'customer_name'          => (string) ($req->customer['name'] ?? $customer['name'] ?? ''),
+                'customer_email'         => $emailOrNull ?? ($customer['email'] ?? null),
+                'customer_vat'           => $req->customer['vat'] ?? null,
+                'sales_user_id'          => $req->salesUserId ?? (get_current_user_id() ?: null),
+                'source'                 => $req->source,
+                'checkin'                => $checkinMin,
+                'checkout'               => $checkoutMax,
+                'nights'                 => $nights,
+                'adults'                 => $totalAdults,
+                'children'               => $totalChild,
+                'child_ages'             => $childAgesAll,
+                'customer_note'          => $req->customerNote,
+                'pickup'                 => $req->pickup,
+                'dropoff'                => $req->dropoff,
+                'subtotal'               => $subtotal,
+                'discount'               => $totalDiscount,
+                'tax'                    => 0,
+                'total'                  => $total,
+                'cost_total'             => 0,
+                'profit_total'           => $total,
+                'currency'               => 'VND',
+                'coupon_id'              => $couponData !== null ? (int) $couponData['id'] : null,
+                'coupon_code'            => $couponData !== null ? (string) $couponData['code'] : null,
+                'payment_status'         => $this->derivePaymentStatus(0, $total),
+                'paid_amount'            => 0,
+                'paid_at'                => $total <= 0 ? current_time('mysql') : null,
+                'partner_payment_status' => 'not_created',
+                'voucher_code'           => $req->voucherCode,
+                'status'                 => 'pending',
+                'created_by'             => get_current_user_id() ?: null,
+                'ip'                     => $req->ip,
+                'user_agent'             => $req->userAgent,
             ];
 
-            $order = $this->orderRepo->create($orderData);
+            $promotedDraft = null;
+            if ($resolvedDraftId !== null) {
+                $candidateDraft = $this->orderRepo->find($resolvedDraftId);
+                if ($candidateDraft !== null && ($candidateDraft['status'] ?? '') === 'draft') {
+                    $promotedDraft = $candidateDraft;
+                }
+            }
+
+            $mergedQuoteMeta = $resolvedQuoteMeta;
+            if ($promotedDraft !== null && is_array($promotedDraft['draft_payload'] ?? null)) {
+                $mergedQuoteMeta = array_merge($promotedDraft['draft_payload'], $mergedQuoteMeta);
+            }
+
+            if ($resolvedBookingQuoteId !== null) {
+                $orderData['booking_quote_id'] = $resolvedBookingQuoteId;
+                if ($mergedQuoteMeta !== []) {
+                    $orderData['draft_payload'] = array_merge($mergedQuoteMeta, [
+                        'booking_quote_id' => $resolvedBookingQuoteId,
+                        'quote_id'         => $resolvedBookingQuoteId,
+                    ]);
+                }
+            }
+
+            $order   = $this->orderRepo->create($orderData);
             $orderId = (int) $order['id'];
 
-            // 9. INSERT order items với proportional discount
-            $itemsCreated = [];
-            $remainingDiscount = $totalDiscount;
-            $lastIndex = count($itemQuotes) - 1;
+            // Nếu đang promote một đơn nháp cụ thể, xoá nháp trong cùng TX để không còn nháp mồ côi.
+            if ($promotedDraft !== null) {
+                $this->orderRepo->delete($resolvedDraftId);
+            }
+
+            // 9. INSERT order items với per-item line_discount chính xác
             foreach ($itemQuotes as $idx => $iq) {
-                $bd    = $iq['breakdown'];
-                $r     = $iq['request'];
-                $input = $iq['input'];
-                $room  = $this->roomRepo->findOrFail($r->roomId);
+                $bd   = $iq['breakdown'];
+                $r    = $iq['request'];
+                $room = $iq['room'];
 
-                // Proportional split: last item soaks rounding error
-                if ($idx === $lastIndex) {
-                    $lineDiscount = $remainingDiscount;
-                } else {
-                    $lineDiscount = $subtotal > 0
-                        ? (int) floor($totalDiscount * $bd->subtotal / $subtotal)
-                        : 0;
-                }
-                $remainingDiscount -= $lineDiscount;
-
-                $lineTotal = $bd->subtotal - $lineDiscount;
+                $lineDiscount = $couponLineDiscount[$idx] + $manualLineDiscount[$idx];
+                $lineTotal    = max(0, $bd->subtotal - $lineDiscount);
 
                 $itemData = [
                     'order_id'              => $orderId,
@@ -227,7 +372,7 @@ final class OrderService
                     'room_id'               => $r->roomId,
                     'name'                  => (string) $room['name'],
                     'booking_type'          => $r->bookingType,
-                    'unit_label'            => 'đêm',
+                    'unit_label'            => 'phòng',
                     'quantity'              => $bd->numRooms,
                     'checkin'               => $r->checkin,
                     'checkout'              => $r->checkout,
@@ -248,36 +393,72 @@ final class OrderService
                     'status'                => 'active',
                 ];
 
-                $itemsCreated[] = $this->itemRepo->create($itemData);
+                $this->itemRepo->create($itemData);
             }
 
-            // 10. Record coupon usage
+            // 10. Record coupon usage atomically (PRC-2)
             if ($couponData !== null) {
                 $this->couponService->recordUsage(
                     (int) $couponData['id'],
                     $orderId,
-                    $req->customer['email'] ?? null,
-                    $totalDiscount,
+                    $emailOrNull,
+                    $couponDiscount,
                 );
             }
 
             // 11. Cập nhật booking_count customer (recompute từ vie_order)
             $this->customerRepo->recomputeBookingCount((int) $customer['id']);
 
+            // 11b. BQ-4: Kết chuyển các khoản thu đã chấp nhận trên báo giá vào sổ thanh toán đơn hàng
+            // (idempotent theo receipt_id, gateway='quote_transfer', chỉ ghi chú nội bộ, KHÔNG gửi lại mail paid cho khách).
+            $actorUserId   = (int) (get_current_user_id() ?: 0);
+            $quoteTransfer = [
+                'credited_amount' => 0,
+                'credited_count'  => 0,
+                'auto_confirmed'  => false,
+                'status'          => 'pending',
+                'payment_status'  => (string) ($orderData['payment_status'] ?? 'pending'),
+                'paid_amount'     => 0,
+                'overflows'       => [],
+            ];
+            if ($resolvedBookingQuoteId !== null && $resolvedBookingQuoteId > 0) {
+                $quoteTransfer = $this->creditQuotePaymentsInTx(
+                    $orderId,
+                    $resolvedBookingQuoteId,
+                    $mergedQuoteMeta,
+                    $actorUserId,
+                );
+            }
+
             // 12. Activity log
+            $afterLog = [
+                'status'         => $quoteTransfer['status'],
+                'total'          => $total,
+                'discount'       => $totalDiscount,
+                'code'           => $code,
+                'coupon_code'    => $couponData['code'] ?? null,
+                'payment_method' => $req->paymentMethod,
+            ];
+            if ($effectiveManual > 0) {
+                $afterLog['manual_discount'] = $effectiveManual;
+            }
+            if ($resolvedBookingQuoteId !== null) {
+                $afterLog['booking_quote_id'] = $resolvedBookingQuoteId;
+            }
+            if ($quoteTransfer['credited_amount'] > 0) {
+                $afterLog['paid_amount']              = $quoteTransfer['paid_amount'];
+                $afterLog['payment_status']           = $quoteTransfer['payment_status'];
+                $afterLog['quote_transferred_amount'] = $quoteTransfer['credited_amount'];
+                $afterLog['quote_transferred_count']  = $quoteTransfer['credited_count'];
+            }
+
             $this->activityRepo->create([
-                'actor_user_id' => get_current_user_id() ?: 0,
+                'actor_user_id' => $actorUserId,
                 'entity_type'   => 'order',
                 'entity_id'     => $orderId,
                 'action'        => 'create',
                 'before_json'   => null,
-                'after_json'    => [
-                    'status'         => 'pending',
-                    'total'          => $total,
-                    'code'           => $code,
-                    'coupon_code'    => $couponData['code'] ?? null,
-                    'payment_method' => $req->paymentMethod,
-                ],
+                'after_json'    => $afterLog,
                 'ip'            => $req->ip,
                 'user_agent'    => $req->userAgent,
             ]);
@@ -288,15 +469,25 @@ final class OrderService
             throw $e;
         }
 
-        // 12. Fire hook after commit
-        do_action(HookRegistry::ORDER_CREATED, $orderId, $this->orderRepo->find($orderId));
+        // 13. Fire hooks after commit (NOTE: do NOT fire PAYMENT_LOGGED for internal quote_transfer)
+        // Overflow alert first: its key is never re-alerted, so a throwing ORDER_* listener must not swallow it.
+        $this->fireQuoteOverflowAlerts($orderId, $quoteTransfer['overflows']);
+        $createdOrder = $this->orderRepo->find($orderId);
+        do_action(HookRegistry::ORDER_CREATED, $orderId, $createdOrder);
+        if (!empty($quoteTransfer['auto_confirmed'])) {
+            do_action(HookRegistry::ORDER_CONFIRMED, $orderId, $createdOrder);
+        }
 
-        // 13. Return detail
+        // 14. Return detail
         return $this->buildDetail($orderId);
     }
 
     public function cancel(int $orderId, string $reason, int $actorUserId = 0, int $refundAmount = 0): array
     {
+        if ($refundAmount < 0) {
+            throw new OrderNotPayableException('invalid_refund_amount', 'Số tiền hoàn không hợp lệ');
+        }
+
         $order = $this->orderRepo->find($orderId);
         if ($order === null) {
             throw new OrderNotFoundException("Đơn hàng #{$orderId} không tồn tại");
@@ -304,52 +495,50 @@ final class OrderService
 
         $this->stateMachine->assertTransition((string) $order['status'], 'cancelled');
 
-        $items     = $this->loadItems($orderId);
-
-        $paidAmount   = (int) ($order['paid_amount'] ?? 0);
-        $refundAmount = max(0, min($refundAmount, $paidAmount));
-
         global $wpdb;
         $wpdb->query('START TRANSACTION');
 
         try {
-            // Restore stock for each active item
-            foreach ($items as $item) {
-                if (($item['status'] ?? 'active') !== 'active') {
-                    continue;
-                }
-                $snapshot       = is_array($item['pricing_snapshot'] ?? null) ? $item['pricing_snapshot'] : [];
-                $roomsAllocated = (int) ($snapshot['num_rooms'] ?? 1);
-                $nights         = $this->dateRange((string) $item['checkin'], (string) $item['checkout']);
-                if ($nights === []) {
-                    continue;
-                }
-
-                $tablePrice = $wpdb->prefix . 'vie_room_price';
-                $placeholders = implode(',', array_fill(0, count($nights), '%s'));
-                $params = array_merge([$roomsAllocated, (int) $item['room_id']], $nights);
-                $sql = $wpdb->prepare(
-                    "UPDATE {$tablePrice} SET stock = stock + %d WHERE room_id = %d AND date IN ({$placeholders})",
-                    ...$params
-                );
-                $wpdb->query($sql);
+            $locked = $this->orderRepo->findForUpdate($orderId);
+            if ($locked === null) {
+                throw new OrderNotFoundException("Đơn hàng #{$orderId} không tồn tại");
             }
 
-            // Compare-and-swap: chỉ cancel khi status hiện tại == status đã đọc.
-            // Chống race với transition() và cron NoShowSweep.
-            if (!$this->orderRepo->updateIfStatus($orderId, (string) $order['status'], [
+            $currentStatus = (string) $locked['status'];
+            $this->stateMachine->assertTransition($currentStatus, 'cancelled');
+
+            $paidBefore = max(0, (int) ($locked['paid_amount'] ?? 0));
+            if ($refundAmount > $paidBefore) {
+                throw new OrderNotPayableException(
+                    'exceeds_refundable_amount',
+                    'Số tiền hoàn vượt quá số tiền khách đã thanh toán'
+                );
+            }
+
+            $items = $this->loadItems($orderId);
+
+            // Restore stock for each active item
+            $this->restoreStock($items);
+
+            // Compare-and-swap: chỉ cancel khi status hiện tại == status vừa khoá.
+            if (!$this->orderRepo->updateIfStatus($orderId, $currentStatus, [
                 'status'        => 'cancelled',
                 'cancelled_at'  => current_time('mysql'),
                 'cancel_reason' => $reason,
             ])) {
                 throw new IllegalTransitionException(
-                    "Đơn đã được chuyển sang trạng thái khác trong lúc bạn thao tác. Vui lòng tải lại."
+                    'Đơn đã được chuyển sang trạng thái khác trong lúc bạn thao tác. Vui lòng tải lại.'
                 );
             }
 
+            // Giải phóng lượt dùng coupon đúng 1 lần (ORD-9)
+            if (!empty($locked['coupon_id'])) {
+                $this->couponService->releaseUsage($orderId);
+            }
+
             // Recompute booking_count cho customer (đơn vừa cancel sẽ bị loại)
-            if (!empty($order['customer_id'])) {
-                $this->customerRepo->recomputeBookingCount((int) $order['customer_id']);
+            if (!empty($locked['customer_id'])) {
+                $this->customerRepo->recomputeBookingCount((int) $locked['customer_id']);
             }
 
             // Update each item
@@ -364,7 +553,7 @@ final class OrderService
                 ]);
             }
 
-            // Refund via PaymentLedger (single source of truth)
+            // Refund via PaymentLedger (single source of truth; sets 'refunded' + paid_at=null on full refund)
             $ledgerResult = null;
             if ($refundAmount > 0) {
                 $paymentReq = new PaymentRequest(
@@ -379,21 +568,33 @@ final class OrderService
                     createdBy:     $actorUserId ?: null,
                     rawPayload:    null,
                 );
-                $ledgerResult = $this->paymentLedger->recordInTx($paymentReq);
+                $ledgerResult = $this->paymentLedger->recordInTx($paymentReq, true);
             }
 
-            // Activity log
+            $paidAfter = $ledgerResult !== null
+                ? (int) $ledgerResult['paid_amount']
+                : $paidBefore;
+            $paymentStatusAfter = $ledgerResult !== null
+                ? (string) $ledgerResult['payment_status']
+                : (string) ($locked['payment_status'] ?? 'pending');
+
+            // Activity log (ghi nhận đúng paid_amount & payment_status sau hoàn tiền)
             $this->activityRepo->create([
                 'actor_user_id' => $actorUserId,
                 'entity_type'   => 'order',
                 'entity_id'     => $orderId,
                 'action'        => 'cancel',
-                'before_json'   => ['status' => $order['status'], 'paid_amount' => $paidAmount],
+                'before_json'   => [
+                    'status'         => $currentStatus,
+                    'paid_amount'    => $paidBefore,
+                    'payment_status' => (string) ($locked['payment_status'] ?? 'pending'),
+                ],
                 'after_json'    => [
-                    'status'        => 'cancelled',
-                    'cancel_reason' => $reason,
-                    'refund_amount' => $refundAmount,
-                    'paid_amount'   => $paidAmount,
+                    'status'         => 'cancelled',
+                    'cancel_reason'  => $reason,
+                    'refund_amount'  => $refundAmount,
+                    'paid_amount'    => $paidAfter,
+                    'payment_status' => $paymentStatusAfter,
                 ],
             ]);
 
@@ -409,10 +610,11 @@ final class OrderService
         }
 
         $refundCtx = [
-            'paid_amount'    => $paidAmount,
+            'paid_amount'    => $paidBefore,
             'refund_amount'  => $refundAmount,
-            'remaining_held' => $paidAmount - $refundAmount,
-            'penalty_amount' => max(0, $paidAmount - $refundAmount),
+            'remaining_held' => $paidAfter,
+            'penalty_amount' => max(0, $paidBefore - $refundAmount),
+            'payment_status' => $paymentStatusAfter,
             'reason'         => $reason,
         ];
         $cancelledOrder = $this->orderRepo->find($orderId);
@@ -444,6 +646,7 @@ final class OrderService
         }
 
         global $wpdb;
+        $quoteOverflows = [];
         $wpdb->query('START TRANSACTION');
         try {
             $patch = ['status' => $newStatus];
@@ -453,11 +656,43 @@ final class OrderService
                 $patch['completed_at'] = current_time('mysql');
             }
             // Compare-and-swap: chỉ update khi status hiện tại == $current.
-            // Chống race với cron NoShowSweep và 2 admin cùng bấm 2 button.
             if (!$this->orderRepo->updateIfStatus($orderId, $current, $patch)) {
                 throw new IllegalTransitionException(
-                    "Đơn đã được chuyển sang trạng thái khác trong lúc bạn thao tác. Vui lòng tải lại."
+                    'Đơn đã được chuyển sang trạng thái khác trong lúc bạn thao tác. Vui lòng tải lại.'
                 );
+            }
+
+            // BQ-4: Khi xác nhận đơn gắn với báo giá, kết chuyển mọi biên nhận đã thu còn thiếu (idempotent theo receipt_id).
+            if ($newStatus === 'confirmed' && (int) ($order['booking_quote_id'] ?? 0) > 0) {
+                $quoteOverflows = $this->creditQuotePaymentsInTx(
+                    $orderId,
+                    (int) $order['booking_quote_id'],
+                    is_array($order['draft_payload'] ?? null) ? $order['draft_payload'] : [],
+                    $actorUserId,
+                )['overflows'];
+            }
+
+            if ($newStatus === 'no_show' && $current === 'pending') {
+                $items = $this->loadItems($orderId);
+                $this->restoreStock($items);
+
+                foreach ($items as $item) {
+                    if (($item['status'] ?? 'active') !== 'active') {
+                        continue;
+                    }
+                    $this->itemRepo->update((int) $item['id'], [
+                        'status' => 'no_show',
+                    ]);
+                }
+
+                // Giải phóng lượt dùng coupon đúng 1 lần (ORD-9)
+                if (!empty($order['coupon_id'])) {
+                    $this->couponService->releaseUsage($orderId);
+                }
+
+                if (!empty($order['customer_id'])) {
+                    $this->customerRepo->recomputeBookingCount((int) $order['customer_id']);
+                }
             }
 
             $this->activityRepo->create([
@@ -475,6 +710,8 @@ final class OrderService
             throw $e;
         }
 
+        // Overflow alert first (never re-alerted): a throwing ORDER_* listener must not swallow it.
+        $this->fireQuoteOverflowAlerts($orderId, $quoteOverflows);
         $updated = $this->orderRepo->find($orderId);
         $hookMap = [
             'confirmed' => HookRegistry::ORDER_CONFIRMED,
@@ -501,6 +738,685 @@ final class OrderService
         return $order;
     }
 
+    /**
+     * @return array{enforce_active: bool, is_staff: bool, manual_discount: int, booking_quote_id: ?int, draft_id: ?int}
+     */
+    private function resolveCreateOptions(
+        OrderRequest $req,
+        bool|array|null $options,
+        ?bool $isStaff,
+        int $manualDiscount,
+        ?int $bookingQuoteId,
+        ?int $draftId,
+        array $extra,
+    ): array {
+        $optEnforceActive = is_bool($options) ? $options : null;
+        $optArray         = is_array($options) ? $options : [];
+
+        if (array_key_exists('enforce_active', $optArray)) {
+            $optEnforceActive = (bool) $optArray['enforce_active'];
+        } elseif (array_key_exists('enforceActive', $optArray)) {
+            $optEnforceActive = (bool) $optArray['enforceActive'];
+        } elseif (array_key_exists('enforce_active', $extra)) {
+            $optEnforceActive = (bool) $extra['enforce_active'];
+        } elseif (array_key_exists('enforceActive', $extra)) {
+            $optEnforceActive = (bool) $extra['enforceActive'];
+        }
+
+        if ($isStaff === null) {
+            if (array_key_exists('is_staff', $optArray)) {
+                $isStaff = (bool) $optArray['is_staff'];
+            } elseif (array_key_exists('isStaff', $optArray)) {
+                $isStaff = (bool) $optArray['isStaff'];
+            } elseif (array_key_exists('is_staff', $extra)) {
+                $isStaff = (bool) $extra['is_staff'];
+            } elseif (array_key_exists('isStaff', $extra)) {
+                $isStaff = (bool) $extra['isStaff'];
+            }
+        }
+
+        if ($manualDiscount === 0) {
+            if (array_key_exists('manual_discount', $optArray) && $optArray['manual_discount'] !== null) {
+                $manualDiscount = (int) $optArray['manual_discount'];
+            } elseif (array_key_exists('manualDiscount', $optArray) && $optArray['manualDiscount'] !== null) {
+                $manualDiscount = (int) $optArray['manualDiscount'];
+            } elseif (array_key_exists('manual_discount', $extra) && $extra['manual_discount'] !== null) {
+                $manualDiscount = (int) $extra['manual_discount'];
+            } elseif (property_exists($req, 'manualDiscount') && $req->manualDiscount !== null) {
+                $manualDiscount = (int) $req->manualDiscount;
+            }
+        }
+
+        if ($bookingQuoteId === null) {
+            $rawBq = $optArray['booking_quote_id']
+                ?? $optArray['bookingQuoteId']
+                ?? $extra['booking_quote_id']
+                ?? (property_exists($req, 'bookingQuoteId') ? $req->bookingQuoteId : null);
+            if ($rawBq !== null && $rawBq !== '') {
+                $bookingQuoteId = (int) $rawBq;
+            }
+        }
+
+        if ($draftId === null) {
+            $rawDraft = $optArray['draft_id']
+                ?? $optArray['draftId']
+                ?? $extra['draft_id']
+                ?? (property_exists($req, 'draftId') ? $req->draftId : null);
+            if ($rawDraft !== null && $rawDraft !== '') {
+                $draftId = (int) $rawDraft;
+            }
+        }
+
+        $resolvedIsStaff = $isStaff ?? (
+            function_exists('current_user_can')
+            && current_user_can('vie_create_orders')
+            && $req->source !== 'website'
+        );
+        $resolvedEnforceActive = $optEnforceActive ?? !$resolvedIsStaff;
+
+        $quoteMeta = [];
+        if (is_array($optArray['draft_payload'] ?? null)) {
+            $quoteMeta = $optArray['draft_payload'];
+        } elseif (is_array($extra['draft_payload'] ?? null)) {
+            $quoteMeta = $extra['draft_payload'];
+        }
+        foreach (['quote_receipts', 'quote_paid_amount', 'quote_code'] as $metaKey) {
+            if (array_key_exists($metaKey, $optArray)) {
+                $quoteMeta[$metaKey] = $optArray[$metaKey];
+            } elseif (array_key_exists($metaKey, $extra)) {
+                $quoteMeta[$metaKey] = $extra[$metaKey];
+            }
+        }
+
+        return [
+            'enforce_active'   => $resolvedEnforceActive,
+            'is_staff'         => $resolvedIsStaff,
+            'manual_discount'  => $manualDiscount,
+            'booking_quote_id' => $bookingQuoteId,
+            'draft_id'         => $draftId,
+            'quote_meta'       => $quoteMeta,
+        ];
+    }
+
+    public static function isActiveQuoteSyncStatus(string $status): bool
+    {
+        return in_array($status, self::ACTIVE_QUOTE_SYNC_STATUSES, true);
+    }
+
+    /**
+     * Find the active (non-cancelled, non-draft, non-no_show) order linked to `$quoteId`.
+     */
+    public static function findActivePayableOrderInRepo(OrderRepository $orderRepo, int $quoteId): ?array
+    {
+        if ($quoteId <= 0) {
+            return null;
+        }
+
+        $candidate = $orderRepo->findActiveByBookingQuoteId($quoteId);
+        if ($candidate === null) {
+            return null;
+        }
+        if (self::isActiveQuoteSyncStatus((string) ($candidate['status'] ?? ''))) {
+            return $candidate;
+        }
+
+        $excludedId = (int) ($candidate['id'] ?? 0);
+        if ($excludedId > 0) {
+            $next = $orderRepo->findActiveByBookingQuoteId($quoteId, $excludedId);
+            if ($next !== null && self::isActiveQuoteSyncStatus((string) ($next['status'] ?? ''))) {
+                return $next;
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * Credit accepted quote receipts to the active (non-cancelled, non-draft, non-no_show) order
+     * linked to `$quoteId` in its own transaction. Idempotent per receipt and capped per order.
+     * No linked active order -> no-op.
+     *
+     * @return array{order_id:?int,credited_amount:int,credited_count:int,auto_confirmed:bool,status:?string,payment_status:?string,paid_amount:int,overflow_amount:int}
+     */
+    public function syncQuotePaymentsForQuote(int $quoteId, int $actorUserId = 0): array
+    {
+        $noop = [
+            'order_id'        => null,
+            'credited_amount' => 0,
+            'credited_count'  => 0,
+            'auto_confirmed'  => false,
+            'status'          => null,
+            'payment_status'  => null,
+            'paid_amount'     => 0,
+            'overflow_amount' => 0,
+        ];
+        if ($quoteId <= 0) {
+            return $noop;
+        }
+
+        $candidate = self::findActivePayableOrderInRepo($this->orderRepo, $quoteId);
+        if ($candidate === null) {
+            return $noop;
+        }
+        $orderId = (int) ($candidate['id'] ?? 0);
+        if ($orderId <= 0) {
+            return $noop;
+        }
+
+        global $wpdb;
+        if ($wpdb->query('START TRANSACTION') === false) {
+            throw new \RuntimeException('Could not start quote payment sync transaction');
+        }
+
+        try {
+            $locked = $this->orderRepo->findForUpdate($orderId);
+            if (
+                $locked === null
+                || (int) ($locked['booking_quote_id'] ?? 0) !== $quoteId
+                || !self::isActiveQuoteSyncStatus((string) ($locked['status'] ?? ''))
+            ) {
+                $wpdb->query('COMMIT');
+                return $noop;
+            }
+
+            $beforeStatus    = (string) ($locked['status'] ?? 'pending');
+            $beforePaid      = max(0, (int) ($locked['paid_amount'] ?? 0));
+            $beforePayStatus = (string) ($locked['payment_status'] ?? 'pending');
+            $draftMeta       = is_array($locked['draft_payload'] ?? null) ? $locked['draft_payload'] : [];
+
+            $transfer = $this->creditQuotePaymentsInTx(
+                $orderId,
+                $quoteId,
+                $draftMeta,
+                $actorUserId,
+            );
+
+            if ($transfer['credited_amount'] > 0) {
+                $this->activityRepo->create([
+                    'actor_user_id' => $actorUserId,
+                    'entity_type'   => 'order',
+                    'entity_id'     => $orderId,
+                    'action'        => 'quote_payment_synced',
+                    'before_json'   => [
+                        'status'         => $beforeStatus,
+                        'paid_amount'    => $beforePaid,
+                        'payment_status' => $beforePayStatus,
+                    ],
+                    'after_json'    => [
+                        'status'                   => $transfer['status'],
+                        'paid_amount'              => $transfer['paid_amount'],
+                        'payment_status'           => $transfer['payment_status'],
+                        'booking_quote_id'         => $quoteId,
+                        'quote_transferred_amount' => $transfer['credited_amount'],
+                        'quote_transferred_count'  => $transfer['credited_count'],
+                    ],
+                ]);
+            }
+
+            if ($wpdb->query('COMMIT') === false) {
+                throw new \RuntimeException('Could not commit quote payment sync transaction');
+            }
+        } catch (\Throwable $e) {
+            $wpdb->query('ROLLBACK');
+            throw $e;
+        }
+
+        // Sau commit: tiền đã ghi sổ — lỗi của listener phía sau không được làm caller tưởng sync thất bại.
+        if (!empty($transfer['auto_confirmed']) && function_exists('do_action')) {
+            try {
+                $updatedOrder = $this->orderRepo->find($orderId);
+                do_action(HookRegistry::ORDER_CONFIRMED, $orderId, $updatedOrder);
+            } catch (\Throwable $e) {
+                error_log(sprintf('[vie] ORDER_CONFIRMED listener failed after quote sync for order #%d: %s', $orderId, $e->getMessage()));
+            }
+        }
+        $this->fireQuoteOverflowAlerts($orderId, $transfer['overflows']);
+
+        return [
+            'order_id'        => $orderId,
+            'credited_amount' => $transfer['credited_amount'],
+            'credited_count'  => $transfer['credited_count'],
+            'auto_confirmed'  => $transfer['auto_confirmed'],
+            'status'          => $transfer['status'],
+            'payment_status'  => $transfer['payment_status'],
+            'paid_amount'     => $transfer['paid_amount'],
+            'overflow_amount' => array_sum(array_map(
+                static fn(array $ov): int => (int) ($ov['overflow_amount'] ?? 0),
+                $transfer['overflows'],
+            )),
+        ];
+    }
+
+    /**
+     * Credit accepted receipts from a linked booking quote into the order payment ledger inside an active TX.
+     *
+     * - Idempotent per `receipt_id` via `(gateway = 'quote_transfer', transaction_id = 'quote_receipt:<id>')`
+     *   (or `'quote_paid:<quote_id>'` when only aggregate `quote_paid_amount` exists).
+     * - Never collides with SePay replay checks on `gateway = 'sepay'`.
+     * - Appends an internal admin note on `vie_order.internal_note` and does NOT fire `PAYMENT_LOGGED`
+     *   so customers are never re-sent "paid" emails for internal quote-to-order transfers.
+     *
+     * - Money the quote received beyond the order's remaining due is NOT credited: it is logged once per
+     *   ledger key (`quote_payment_overflow` activity + internal note) and returned in `overflows` so the
+     *   caller fires `PAYMENT_NEEDS_REVIEW` after commit (admin alert, manual refund/reconciliation).
+     *
+     * @return array{credited_amount:int,credited_count:int,auto_confirmed:bool,status:string,payment_status:string,paid_amount:int,overflows:list<array<string,mixed>>}
+     */
+    private function creditQuotePaymentsInTx(
+        int $orderId,
+        int $quoteId,
+        array $draftMeta,
+        int $actorUserId,
+    ): array {
+        $currentOrder = $this->orderRepo->find($orderId) ?? [];
+        $summary = [
+            'credited_amount' => 0,
+            'credited_count'  => 0,
+            'auto_confirmed'  => false,
+            'status'          => (string) ($currentOrder['status'] ?? 'pending'),
+            'payment_status'  => (string) ($currentOrder['payment_status'] ?? 'pending'),
+            'paid_amount'     => max(0, (int) ($currentOrder['paid_amount'] ?? 0)),
+            // Tiền báo giá đã thu nhưng KHÔNG ghi được vào sổ đơn vì đơn đã đủ tiền / tổng đơn thấp hơn
+            // (chuyển sang đối soát thủ công; caller fire PAYMENT_NEEDS_REVIEW sau commit).
+            'overflows'       => [],
+        ];
+
+        if ($quoteId <= 0) {
+            return $summary;
+        }
+
+        $quoteRow   = $this->findBookingQuoteSafe($quoteId);
+        $dbReceipts = $this->loadAcceptedQuoteReceiptsSafe($quoteId);
+        $quoteCode  = trim((string) ($quoteRow['code'] ?? $draftMeta['quote_code'] ?? ''));
+
+        // Chỉ tin dữ liệu server (biên nhận accepted trong DB, hoặc paid_amount của báo giá).
+        // draft_payload do client gửi (quote_receipts / quote_paid_amount) KHÔNG được dùng để ghi tiền.
+        $receiptsToCredit = [];
+        $dbReceiptSum     = 0;
+        foreach ($dbReceipts as $rcpt) {
+            $amt = (int) ($rcpt['received_amount'] ?? 0);
+            if ($amt <= 0) {
+                continue;
+            }
+            $dbReceiptSum      += $amt;
+            $receiptsToCredit[] = [
+                'receipt_id'     => (int) ($rcpt['id'] ?? 0),
+                'transaction_id' => trim((string) ($rcpt['transaction_id'] ?? '')),
+                'invoice'        => trim((string) ($rcpt['invoice'] ?? '')),
+                'amount'         => $amt,
+                'paid_at'        => $this->normalizeReceiptPaidAt($rcpt['paid_at'] ?? null),
+            ];
+        }
+        $quotePaid = $quoteRow !== null ? max(0, (int) ($quoteRow['paid_amount'] ?? 0)) : 0;
+        if ($receiptsToCredit === [] && $quotePaid > 0) {
+            $receiptsToCredit[] = [
+                'receipt_id'     => 0,
+                'transaction_id' => '',
+                'invoice'        => '',
+                'amount'         => $quotePaid,
+                'paid_at'        => $this->normalizeReceiptPaidAt($quoteRow['updated_at'] ?? null),
+            ];
+        }
+
+        if ($receiptsToCredit === []) {
+            return $summary;
+        }
+
+        // Trần kết chuyển: tổng đã ghi 'quote_transfer' cho đơn không bao giờ vượt số tiền báo giá đã thu
+        // (chặn cộng trùng khi lần trước kết chuyển gộp 'quote_paid:<id>' rồi lần sau đọc được biên nhận lẻ).
+        $creditCap       = max($quotePaid, $dbReceiptSum);
+        $alreadyCredited = $this->sumQuoteTransferCredits($orderId);
+
+        $quoteLabel   = $quoteCode !== '' ? $quoteCode : ('#' . $quoteId);
+        $orderTotal   = max(0, (int) ($currentOrder['total'] ?? 0));
+        $runningPaid  = $summary['paid_amount'];
+        $flaggedKeys  = null; // lazy: ledger keys đã chuyển đối soát (vượt số phải thu) của đơn này
+        $overflowNote = [];
+
+        foreach ($receiptsToCredit as $rcpt) {
+            $rawAmount = (int) $rcpt['amount'];
+            $receiptId = (int) $rcpt['receipt_id'];
+            if ($rawAmount <= 0) {
+                continue;
+            }
+
+            $ledgerTxId = $receiptId > 0
+                ? ('quote_receipt:' . $receiptId)
+                : ('quote_paid:' . $quoteId);
+
+            if ($this->hasQuoteTransferTransaction($ledgerTxId)) {
+                // Biên nhận này đã được kết chuyển vào sổ thanh toán → bỏ qua (idempotent).
+                continue;
+            }
+
+            $flaggedKeys ??= $this->loadQuoteOverflowKeys($orderId);
+            if (isset($flaggedKeys[$ledgerTxId])) {
+                // Biên nhận đã chuyển đối soát thủ công vì vượt số phải thu → không tự ghi lại (tránh ghi trùng
+                // nếu admin đã xử lý tay), không báo lại.
+                continue;
+            }
+
+            $remainingQuoteCap = max(0, $creditCap - $alreadyCredited);
+            $remainingOrderDue = max(0, $orderTotal - $runningPaid);
+            $quoteCapped       = min($rawAmount, $remainingQuoteCap);
+            $amount            = min($quoteCapped, $remainingOrderDue);
+            $overflow          = max(0, $quoteCapped - max(0, $amount));
+            if ($overflow > 0) {
+                // Khách trả qua báo giá nhiều hơn số đơn còn phải thu (đơn đã đủ tiền / tổng đơn thấp hơn báo giá):
+                // KHÔNG im lặng bỏ qua — ghi nhật ký + ghi chú nội bộ trong TX, caller báo admin sau commit.
+                $overflowEntry = [
+                    'ledger_key'       => $ledgerTxId,
+                    'receipt_id'       => $receiptId > 0 ? $receiptId : null,
+                    'booking_quote_id' => $quoteId,
+                    'quote_code'       => $quoteCode !== '' ? $quoteCode : null,
+                    'received_amount'  => $rawAmount,
+                    'credited_amount'  => max(0, $amount),
+                    'overflow_amount'  => $overflow,
+                    'order_total'      => $orderTotal,
+                    'paid_before'      => $runningPaid,
+                    'transaction_id'   => $rcpt['transaction_id'] !== '' ? $rcpt['transaction_id'] : null,
+                    'invoice'          => $rcpt['invoice'] !== '' ? $rcpt['invoice'] : null,
+                    'paid_at'          => $rcpt['paid_at'],
+                ];
+                $this->activityRepo->create([
+                    'actor_user_id' => $actorUserId,
+                    'entity_type'   => 'order',
+                    'entity_id'     => $orderId,
+                    'action'        => 'quote_payment_overflow',
+                    'before_json'   => null,
+                    'after_json'    => $overflowEntry,
+                ]);
+                $flaggedKeys[$ledgerTxId] = true;
+                $summary['overflows'][]   = $overflowEntry;
+                $overflowNote[]           = sprintf(
+                    '[Cần đối soát] Báo giá %s đã thu %s%s nhưng đơn chỉ còn phải thu %s: %s CHƯA ghi vào sổ đơn — kiểm tra hoàn tiền/xử lý thủ công.',
+                    $quoteLabel,
+                    Money::vnd($rawAmount),
+                    $receiptId > 0 ? ' (biên nhận #' . $receiptId . ')' : '',
+                    Money::vnd($remainingOrderDue),
+                    Money::vnd($overflow)
+                );
+            }
+            if ($amount <= 0) {
+                // Đã chạm trần kết chuyển của báo giá hoặc số tiền còn phải thu của đơn → không ghi sổ.
+                continue;
+            }
+
+            $type    = ($orderTotal > 0 && ($runningPaid + $amount) < $orderTotal) ? 'deposit' : 'payment';
+            $details = [];
+            if ($receiptId > 0) {
+                $details[] = 'biên nhận #' . $receiptId;
+            }
+            if ($rcpt['transaction_id'] !== '') {
+                $details[] = 'GD SePay ' . $rcpt['transaction_id'];
+            }
+            if ($rcpt['invoice'] !== '') {
+                $details[] = 'mã ' . $rcpt['invoice'];
+            }
+            if ($amount < $rawAmount) {
+                $details[] = 'giới hạn kết chuyển ' . Money::vnd($amount) . '/' . Money::vnd($rawAmount);
+            }
+            $note = sprintf(
+                '[Nội bộ] Kết chuyển từ báo giá %s%s',
+                $quoteLabel,
+                $details !== [] ? ' (' . implode(', ', $details) . ')' : ''
+            );
+
+            $paymentReq = new PaymentRequest(
+                orderId:        $orderId,
+                type:           $type,
+                amount:         $amount,
+                method:         'bank_transfer',
+                gateway:        'quote_transfer',
+                transactionId:  $ledgerTxId,
+                note:           $note,
+                paidAt:         $rcpt['paid_at'] ?? current_time('mysql'),
+                createdBy:      $actorUserId > 0 ? $actorUserId : null,
+                rawPayload:     [
+                    'source'               => 'booking_quote',
+                    'booking_quote_id'     => $quoteId,
+                    'quote_code'           => $quoteCode !== '' ? $quoteCode : null,
+                    'receipt_id'           => $receiptId > 0 ? $receiptId : null,
+                    'sepay_transaction_id' => $rcpt['transaction_id'] !== '' ? $rcpt['transaction_id'] : null,
+                    'invoice'              => $rcpt['invoice'] !== '' ? $rcpt['invoice'] : null,
+                ],
+                webhookEventId: null,
+            );
+
+            try {
+                $res = $this->paymentLedger->recordInTx($paymentReq, true);
+            } catch (IdempotencyConflictException) {
+                // Receipt already credited to ledger — idempotent no-op.
+                continue;
+            }
+
+            $alreadyCredited             += $amount;
+            $runningPaid                  = (int) ($res['paid_amount'] ?? ($runningPaid + $amount));
+            $summary['credited_amount']  += $amount;
+            $summary['credited_count']++;
+            $summary['paid_amount']       = $runningPaid;
+            $summary['payment_status']    = (string) ($res['payment_status'] ?? $summary['payment_status']);
+            $summary['status']            = (string) ($res['order']['status'] ?? $summary['status']);
+            if (!empty($res['auto_confirmed'])) {
+                $summary['auto_confirmed'] = true;
+            }
+        }
+
+        if ($summary['credited_amount'] > 0 || $overflowNote !== []) {
+            $latestOrder = $this->orderRepo->find($orderId);
+            if ($latestOrder !== null) {
+                $existingInternal = trim((string) ($latestOrder['internal_note'] ?? ''));
+                $noteLines        = [];
+                if ($summary['credited_amount'] > 0) {
+                    $noteLines[] = sprintf(
+                        '[Hệ thống] Đã kết chuyển %s (%d biên nhận) từ báo giá %s vào sổ thanh toán đơn hàng.',
+                        Money::vnd($summary['credited_amount']),
+                        $summary['credited_count'],
+                        $quoteLabel
+                    );
+                }
+                $adminNoteLine    = implode("\n", array_merge($noteLines, $overflowNote));
+                $updatedInternal  = $existingInternal !== ''
+                    ? ($existingInternal . "\n" . $adminNoteLine)
+                    : $adminNoteLine;
+                $patched          = $this->orderRepo->update($orderId, ['internal_note' => $updatedInternal]);
+                $summary['status']         = (string) ($patched['status'] ?? $summary['status']);
+                $summary['payment_status'] = (string) ($patched['payment_status'] ?? $summary['payment_status']);
+                $summary['paid_amount']    = max(0, (int) ($patched['paid_amount'] ?? $summary['paid_amount']));
+            }
+        }
+
+        return $summary;
+    }
+
+    /**
+     * Ledger keys (`quote_receipt:<id>` / `quote_paid:<quoteId>`) đã được chuyển đối soát thủ công vì vượt
+     * số tiền còn phải thu của đơn (activity log append-only `quote_payment_overflow`).
+     *
+     * @return array<string,true>
+     */
+    private function loadQuoteOverflowKeys(int $orderId): array
+    {
+        global $wpdb;
+        $table = $wpdb->prefix . 'vie_activity_log';
+        $rows  = $wpdb->get_results($wpdb->prepare(
+            "SELECT after_json FROM {$table} WHERE entity_type = %s AND entity_id = %d AND action = %s",
+            'order',
+            $orderId,
+            'quote_payment_overflow'
+        ), ARRAY_A);
+        $keys = [];
+        foreach (is_array($rows) ? $rows : [] as $row) {
+            $json    = is_array($row) ? ($row['after_json'] ?? null) : null;
+            $decoded = is_string($json) ? json_decode($json, true) : (is_array($json) ? $json : null);
+            $key     = is_array($decoded) ? trim((string) ($decoded['ledger_key'] ?? '')) : '';
+            if ($key !== '') {
+                $keys[$key] = true;
+            }
+        }
+        return $keys;
+    }
+
+    /**
+     * Báo admin (sau commit) các khoản tiền báo giá vượt số phải thu của đơn — đã ghi nhật ký trong TX.
+     *
+     * @param list<array<string,mixed>> $overflows
+     */
+    private function fireQuoteOverflowAlerts(int $orderId, array $overflows): void
+    {
+        if ($overflows === [] || !function_exists('do_action')) {
+            return;
+        }
+        $order     = $this->orderRepo->find($orderId) ?? [];
+        $orderCode = trim((string) ($order['code'] ?? ''));
+        foreach ($overflows as $ov) {
+            $quoteLabel = (string) ($ov['quote_code'] ?? '') !== ''
+                ? (string) $ov['quote_code']
+                : ('#' . (int) ($ov['booking_quote_id'] ?? 0));
+            try {
+                do_action(HookRegistry::PAYMENT_NEEDS_REVIEW, [
+                    'source'           => 'order',
+                    'reason'           => 'amount_mismatch',
+                    'amount'           => (int) ($ov['overflow_amount'] ?? 0),
+                    'memo'             => sprintf(
+                        'Báo giá %s thu %s, đơn chỉ còn phải thu %s; %s chưa ghi vào sổ đơn (cần hoàn tiền/xử lý thủ công).',
+                        $quoteLabel,
+                        Money::vnd((int) ($ov['received_amount'] ?? 0)),
+                        Money::vnd(max(0, (int) ($ov['order_total'] ?? 0) - (int) ($ov['paid_before'] ?? 0))),
+                        Money::vnd((int) ($ov['overflow_amount'] ?? 0))
+                    ),
+                    'reference_id'     => (string) ($ov['ledger_key'] ?? ''),
+                    'code'             => $orderCode,
+                    'matched_id'       => $orderId,
+                    'matched_code'     => $orderCode,
+                    'transaction_id'   => (string) ($ov['transaction_id'] ?? ''),
+                    'received_at'      => (string) ($ov['paid_at'] ?? current_time('mysql')),
+                    'webhook_event_id' => null,
+                ]);
+            } catch (\Throwable $e) {
+                error_log(sprintf('[vie] quote overflow alert failed for order #%d: %s', $orderId, $e->getMessage()));
+            }
+        }
+    }
+
+    /** Tổng tiền đã kết chuyển từ báo giá vào sổ của đơn (gateway = 'quote_transfer'). */
+    private function sumQuoteTransferCredits(int $orderId): int
+    {
+        global $wpdb;
+        $table = $wpdb->prefix . 'vie_payment_log';
+        $sum   = $wpdb->get_var($wpdb->prepare(
+            "SELECT COALESCE(SUM(amount), 0) FROM {$table}
+              WHERE order_id = %d AND gateway = %s AND type IN ('deposit','payment')",
+            $orderId,
+            'quote_transfer'
+        ));
+        return max(0, (int) $sum);
+    }
+
+    private function hasQuoteTransferTransaction(string $ledgerTxId): bool
+    {
+        global $wpdb;
+        $table = $wpdb->prefix . 'vie_payment_log';
+        $found = $wpdb->get_var($wpdb->prepare(
+            "SELECT id FROM {$table} WHERE gateway = %s AND transaction_id = %s LIMIT 1",
+            'quote_transfer',
+            $ledgerTxId
+        ));
+        return $found !== null;
+    }
+
+    private function normalizeReceiptPaidAt(mixed $raw): ?string
+    {
+        if (!is_string($raw)) {
+            return null;
+        }
+        $trimmed = trim($raw);
+        if (preg_match('/^\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}$/', $trimmed) === 1) {
+            return $trimmed;
+        }
+        return null;
+    }
+
+    /**
+     * Báo giá được phép liên kết với đơn: tồn tại, đang ở trạng thái `published` và người tạo đơn
+     * có quyền xem báo giá đó (cùng điều kiện với endpoint order-draft).
+     *
+     * @throws OrderException
+     */
+    private function loadLinkableQuote(int $quoteId, bool $forUpdate): array
+    {
+        $repo  = $this->quoteRepo ?? new BookingQuoteRepository();
+        $quote = $forUpdate ? $repo->lockForUpdate($quoteId) : $repo->find($quoteId);
+        if ($quote === null) {
+            throw new OrderException('Báo giá liên kết không tồn tại');
+        }
+        if ((string) ($quote['status'] ?? '') !== 'published') {
+            throw new OrderException('Báo giá liên kết chưa phát hành hoặc đã bị thu hồi, không thể tạo đơn');
+        }
+        $actorId = (int) (get_current_user_id() ?: 0);
+        if ($actorId > 0 && !$repo->canUserAccess($actorId, $quote)) {
+            throw new OrderException('Bạn không có quyền tạo đơn từ báo giá này');
+        }
+        return $quote;
+    }
+
+    private function findBookingQuoteSafe(int $quoteId): ?array
+    {
+        if ($quoteId <= 0) {
+            return null;
+        }
+        global $wpdb;
+        $prevSuppress = method_exists($wpdb, 'suppress_errors') ? $wpdb->suppress_errors(true) : false;
+        $savedError   = (string) ($wpdb->last_error ?? '');
+        try {
+            $repo = $this->quoteRepo ?? (class_exists(BookingQuoteRepository::class) ? new BookingQuoteRepository() : null);
+            if ($repo === null) {
+                return null;
+            }
+            $row = $repo->find($quoteId);
+            if ((string) ($wpdb->last_error ?? '') !== '') {
+                $wpdb->last_error = $savedError;
+                return null;
+            }
+            return is_array($row) ? $row : null;
+        } catch (\Throwable) {
+            $wpdb->last_error = $savedError;
+            return null;
+        } finally {
+            if (method_exists($wpdb, 'suppress_errors')) {
+                $wpdb->suppress_errors($prevSuppress);
+            }
+        }
+    }
+
+    /**
+     * @return list<array<string,mixed>>
+     */
+    private function loadAcceptedQuoteReceiptsSafe(int $quoteId): array
+    {
+        if ($quoteId <= 0) {
+            return [];
+        }
+        global $wpdb;
+        $prevSuppress = method_exists($wpdb, 'suppress_errors') ? $wpdb->suppress_errors(true) : false;
+        $savedError   = (string) ($wpdb->last_error ?? '');
+        try {
+            $repo = $this->quotePaymentRepo ?? (class_exists(BookingQuotePaymentRepository::class) ? new BookingQuotePaymentRepository() : null);
+            if ($repo === null) {
+                return [];
+            }
+            $rows = $repo->acceptedReceipts($quoteId);
+            return is_array($rows) ? $rows : [];
+        } catch (\Throwable) {
+            $wpdb->last_error = $savedError;
+            return [];
+        } finally {
+            if (method_exists($wpdb, 'suppress_errors')) {
+                $wpdb->suppress_errors($prevSuppress);
+            }
+        }
+    }
+
     private function loadItems(int $orderId): array
     {
         $result = $this->itemRepo->all([
@@ -509,7 +1425,6 @@ final class OrderService
         ]);
         $items = $result['data'] ?? [];
 
-        // Bổ sung tên khách sạn cho từng item (item chỉ lưu hotel_id).
         $hotelNames = [];
         foreach ($items as &$item) {
             $hotelId = (int) ($item['hotel_id'] ?? 0);
@@ -518,7 +1433,6 @@ final class OrderService
                 $hotelNames[$hotelId] = (string) ($hotel['name'] ?? '');
             }
             $item['hotel_name'] = $hotelNames[$hotelId] ?? '';
-            // Tên phòng là snapshot trong order_item — decode HTML entity cho client.
             $item['name'] = html_entity_decode((string) ($item['name'] ?? ''), ENT_QUOTES | ENT_HTML5, 'UTF-8');
         }
         unset($item);
@@ -542,9 +1456,9 @@ final class OrderService
     {
         $targets = [];
         foreach ($itemQuotes as $iq) {
-            $r       = $iq['request'];
-            $bd      = $iq['breakdown'];
-            $dates   = $this->dateRange($r->checkin, $r->checkout);
+            $r     = $iq['request'];
+            $bd    = $iq['breakdown'];
+            $dates = $this->dateRange($r->checkin, $r->checkout);
             foreach ($dates as $d) {
                 $targets[$r->roomId][$d] = ($targets[$r->roomId][$d] ?? 0) + $bd->numRooms;
             }
@@ -590,14 +1504,7 @@ final class OrderService
     }
 
     /**
-     * Compare-and-swap stock decrement. Mỗi UPDATE chỉ thành công nếu
-     * `stock >= $needed AND is_active = 1` ngay tại thời điểm execute.
-     *
-     * Nếu rows_affected != 1 → có ai đó (race) đã rút stock dưới ngưỡng giữa
-     * checkAndLockStock (SELECT FOR UPDATE) và decrementStock (UPDATE).
-     * Throw StockUnavailableException để TX outer rollback toàn bộ order.
-     *
-     * @throws \Vie\Service\Order\StockUnavailableException
+     * @throws StockUnavailableException
      */
     private function decrementStock(array $targets): void
     {
@@ -606,9 +1513,9 @@ final class OrderService
 
         foreach ($targets as $roomId => $dateMap) {
             foreach ($dateMap as $date => $needed) {
-                $needed = (int) $needed;
-                $rid    = (int) $roomId;
-                $d      = (string) $date;
+                $needed   = (int) $needed;
+                $rid      = (int) $roomId;
+                $d        = (string) $date;
                 $affected = $wpdb->query($wpdb->prepare(
                     "UPDATE {$table}
                         SET stock = stock - %d, updated_at = %s
@@ -626,7 +1533,7 @@ final class OrderService
                     throw new \RuntimeException('Stock decrement SQL failed: ' . $wpdb->last_error);
                 }
                 if ((int) $affected !== 1) {
-                    throw new \Vie\Service\Order\StockUnavailableException(
+                    throw new StockUnavailableException(
                         [$d],
                         sprintf('Phòng không đủ tồn kho cho ngày %s.', $d)
                     );
@@ -635,12 +1542,41 @@ final class OrderService
         }
     }
 
+    private function restoreStock(array $items, ?string $minDate = null): void
+    {
+        global $wpdb;
+        $tablePrice = $wpdb->prefix . 'vie_room_price';
+
+        foreach ($items as $item) {
+            if (($item['status'] ?? 'active') !== 'active') {
+                continue;
+            }
+            $snapshot       = is_array($item['pricing_snapshot'] ?? null) ? $item['pricing_snapshot'] : [];
+            $roomsAllocated = max(1, (int) ($snapshot['num_rooms'] ?? $item['quantity'] ?? 1));
+            $nights         = $this->dateRange((string) $item['checkin'], (string) $item['checkout']);
+            if ($minDate !== null) {
+                $nights = array_values(array_filter($nights, static fn(string $d): bool => $d >= $minDate));
+            }
+            if ($nights === []) {
+                continue;
+            }
+
+            $placeholders = implode(',', array_fill(0, count($nights), '%s'));
+            $params       = array_merge([$roomsAllocated, (int) $item['room_id']], $nights);
+            $sql          = $wpdb->prepare(
+                "UPDATE {$tablePrice} SET stock = stock + %d WHERE room_id = %d AND date IN ({$placeholders})",
+                ...$params
+            );
+            $wpdb->query($sql);
+        }
+    }
+
     /**
      * @return string[] dates in [checkin, checkout)
      */
     private function dateRange(string $checkin, string $checkout): array
     {
-        $dates = [];
+        $dates  = [];
         $cursor = new \DateTimeImmutable($checkin);
         $end    = new \DateTimeImmutable($checkout);
         while ($cursor < $end) {
@@ -652,9 +1588,9 @@ final class OrderService
 
     private function derivePaymentStatus(int $paid, int $total): string
     {
-        if ($total <= 0)       { return 'paid'; }
-        if ($paid <= 0)        { return 'pending'; }
-        if ($paid >= $total)   { return 'paid'; }
+        if ($total <= 0)     { return 'paid'; }
+        if ($paid <= 0)      { return 'pending'; }
+        if ($paid >= $total) { return 'paid'; }
         return 'partial';
     }
 }

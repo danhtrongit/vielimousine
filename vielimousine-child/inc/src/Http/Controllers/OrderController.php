@@ -7,10 +7,13 @@ use Vie\Container;
 use Vie\DTO\OrderRequest;
 use Vie\Repository\OrderRepository;
 use Vie\Service\Coupon\CouponException;
+use Vie\Service\Order\DuplicateBookingQuoteOrderException;
+use Vie\Service\Order\OrderException;
 use Vie\Service\Order\OrderNotFoundException;
 use Vie\Service\Order\OrderService;
 use Vie\Service\Order\RequiresQuoteException;
 use Vie\Service\Order\StockUnavailableException;
+use Vie\Support\ClientIp;
 use Vie\Support\CostVisibility;
 use Vie\Support\ResponseEnvelope;
 use Vie\Support\Validator;
@@ -44,6 +47,14 @@ final class OrderController
     {
         $repo   = Container::get(OrderRepository::class);
         $params = $request->get_params();
+        if (array_key_exists('hotel_ids', $params)) {
+            $parsedHotels = OrderRepository::parseHotelIds($params['hotel_ids']);
+            if ($parsedHotels['applied'] && !$parsedHotels['valid']) {
+                return ResponseEnvelope::error([
+                    ['code' => 'validation_error', 'field' => 'hotel_ids', 'message' => 'Danh sách khách sạn không hợp lệ'],
+                ], 422);
+            }
+        }
 
         // Cache pull báo cáo/bulk (per_page > 100); bảng tương tác (<=100) luôn tươi.
         // Key gồm user id để tôn trọng applyUserScope (sales chỉ thấy đơn của mình).
@@ -89,32 +100,56 @@ final class OrderController
         if (!is_array($data)) {
             $data = [];
         }
+        if (!current_user_can('vie_view_all_orders')) {
+            unset($data['sales_user_id']);
+        }
 
         $v = Validator::validate($data, OrderCreateValidation::rules());
         if ($v->fails()) {
             return ResponseEnvelope::error($v->errors(), 422);
         }
 
-        $cross = OrderCreateValidation::crossValidate($v->validated());
+        $validated = $v->validated();
+        $cross     = OrderCreateValidation::crossValidate($validated);
         if ($cross !== []) {
             return ResponseEnvelope::error($cross, 422);
         }
 
+        if (!current_user_can('vie_view_all_orders')) {
+            $validated['sales_user_id'] = (int) get_current_user_id() ?: null;
+        }
+
         $idemKey = $request->get_header('X-Idempotency-Key') ?: ($data['idempotency_key'] ?? null);
-        $ip      = $_SERVER['REMOTE_ADDR']     ?? null;
+        $ip      = ClientIp::clientIp() ?: null;
         $ua      = $_SERVER['HTTP_USER_AGENT'] ?? null;
 
         try {
-            $validated = $v->validated();
             // Every new payment is settled by a bank transfer and confirmed
             // by the SePay Webhook. Accept legacy values at the request edge,
             // but persist one canonical method for admin and public orders.
             $validated['payment_method'] = 'bank_transfer';
+            $manualDiscount = isset($validated['manual_discount']) ? (int) $validated['manual_discount'] : 0;
+            $bookingQuoteId = isset($validated['booking_quote_id']) ? (int) $validated['booking_quote_id'] : null;
+            $draftId        = isset($validated['draft_id']) ? (int) $validated['draft_id'] : null;
+            // draft_id is deleted on promotion: same ownership check as destroyDraft.
+            if ($draftId !== null && ($denied = self::ensureCanAccessDraft($draftId))) {
+                return $denied;
+            }
+
             $req      = OrderRequest::fromArray($validated, $idemKey, $ip, $ua);
             $orderSvc = Container::get(OrderService::class);
-            $detail   = $orderSvc->create($req);
+            $detail   = $orderSvc->create($req, false, true, $manualDiscount, $bookingQuoteId, $draftId);
 
             return ResponseEnvelope::success(CostVisibility::stripOrder($detail), [], 201);
+        } catch (DuplicateBookingQuoteOrderException $e) {
+            return ResponseEnvelope::error([
+                [
+                    'code'    => 'booking_quote_already_converted',
+                    'field'   => 'booking_quote_id',
+                    'message' => $e->getMessage(),
+                    'meta'    => ['existing_order_id' => $e->existingOrderId],
+                ],
+            ], 409);
         } catch (StockUnavailableException $e) {
             return ResponseEnvelope::error([
                 [
@@ -139,6 +174,10 @@ final class OrderController
                 $errs[] = ['code' => 'coupon_invalid', 'field' => 'coupon_code', 'message' => $msg];
             }
             return ResponseEnvelope::error($errs, 422);
+        } catch (OrderException $e) {
+            return ResponseEnvelope::error([
+                ['code' => 'order_invalid', 'field' => null, 'message' => $e->getMessage()],
+            ], 422);
         }
     }
 
@@ -149,15 +188,28 @@ final class OrderController
             return $denied;
         }
 
-        $data = $request->get_json_params();
-        $v    = Validator::validate($data, \Vie\Validation\Schemas\OrderValidation::updateRules($id));
+        $data = $request->get_json_params() ?? [];
+        if (!is_array($data)) {
+            $data = [];
+        }
+        if (!current_user_can('vie_view_all_orders')) {
+            unset($data['sales_user_id'], $data['partner_payment_status']);
+        }
+
+        $v = Validator::validate($data, \Vie\Validation\Schemas\OrderValidation::updateRules($id));
 
         if ($v->fails()) {
             return ResponseEnvelope::error($v->errors(), 422);
         }
 
+        $validated = $v->validated();
+        $cross     = \Vie\Validation\Schemas\OrderValidation::crossValidate($validated);
+        if ($cross !== []) {
+            return ResponseEnvelope::error($cross, 422);
+        }
+
         $repo = Container::get(OrderRepository::class);
-        $row  = $repo->update($id, CostVisibility::stripWritable($v->validated()));
+        $row  = $repo->update($id, CostVisibility::stripWritable($validated));
         return ResponseEnvelope::success(CostVisibility::stripOrder($row));
     }
 
@@ -218,9 +270,20 @@ final class OrderController
             return ResponseEnvelope::error($v->errors(), 422);
         }
 
-        $svc   = Container::get(OrderDraftService::class);
-        $draft = $svc->save($v->validated(), (int) get_current_user_id());
-        return ResponseEnvelope::success(CostVisibility::stripOrder($draft), [], 201);
+        try {
+            $svc   = Container::get(OrderDraftService::class);
+            $draft = $svc->save($v->validated(), (int) get_current_user_id());
+            return ResponseEnvelope::success(CostVisibility::stripOrder($draft), [], 201);
+        } catch (DuplicateBookingQuoteOrderException $e) {
+            return ResponseEnvelope::error([
+                [
+                    'code'    => 'booking_quote_already_converted',
+                    'field'   => 'booking_quote_id',
+                    'message' => $e->getMessage(),
+                    'meta'    => ['existing_order_id' => $e->existingOrderId],
+                ],
+            ], 409);
+        }
     }
 
     public static function updateDraft(\WP_REST_Request $request): \WP_REST_Response
@@ -246,6 +309,15 @@ final class OrderController
             return ResponseEnvelope::success(CostVisibility::stripOrder($draft));
         } catch (OrderNotFoundException $e) {
             return ResponseEnvelope::notFound('Đơn nháp');
+        } catch (DuplicateBookingQuoteOrderException $e) {
+            return ResponseEnvelope::error([
+                [
+                    'code'    => 'booking_quote_already_converted',
+                    'field'   => 'booking_quote_id',
+                    'message' => $e->getMessage(),
+                    'meta'    => ['existing_order_id' => $e->existingOrderId],
+                ],
+            ], 409);
         }
     }
 

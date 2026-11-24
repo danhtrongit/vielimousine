@@ -8,8 +8,10 @@ use Vie\Email\OrderEmailService;
 use Vie\Repository\ActivityLogRepository;
 use Vie\Repository\OrderRepository;
 use Vie\Service\Order\IllegalTransitionException;
+use Vie\Service\Order\OrderException;
 use Vie\Service\Order\OrderNotFoundException;
 use Vie\Service\Order\OrderService;
+use Vie\Service\Payment\PaymentException;
 use Vie\Service\Settings\EmailSettings;
 use Vie\Support\CostVisibility;
 use Vie\Support\ResponseEnvelope;
@@ -196,8 +198,7 @@ final class OrderActionController
         if (!is_array($body)) {
             $body = [];
         }
-        $reason       = trim((string) ($body['reason'] ?? ''));
-        $refundAmount = (int) ($body['refund_amount'] ?? 0);
+        $reason = trim((string) ($body['reason'] ?? ''));
 
         if ($reason === '') {
             return ResponseEnvelope::error([
@@ -205,9 +206,45 @@ final class OrderActionController
             ], 422);
         }
 
+        $rawRefund    = $body['refund_amount'] ?? 0;
+        $refundAmount = 0;
+        if ($rawRefund !== null && $rawRefund !== '') {
+            $isIntLike = is_int($rawRefund)
+                || (is_string($rawRefund) && preg_match('/^-?\d+$/', trim($rawRefund)) === 1)
+                || (is_float($rawRefund) && is_finite($rawRefund) && floor($rawRefund) === $rawRefund);
+            if (!$isIntLike) {
+                return ResponseEnvelope::error([
+                    ['code' => 'validation_error', 'field' => 'refund_amount', 'message' => 'Số tiền hoàn phải là số nguyên hợp lệ'],
+                ], 422);
+            }
+            $refundAmount = (int) $rawRefund;
+        }
+
         if ($refundAmount < 0) {
             return ResponseEnvelope::error([
                 ['code' => 'validation_error', 'field' => 'refund_amount', 'message' => 'Số tiền hoàn không hợp lệ'],
+            ], 422);
+        }
+
+        if ($refundAmount > 0 && !current_user_can('vie_manage_payments')) {
+            return ResponseEnvelope::error([
+                ['code' => 'forbidden', 'field' => null, 'message' => 'Chỉ quản trị viên được ghi hoàn tiền'],
+            ], 403);
+        }
+
+        $order = Container::get(OrderRepository::class)->find($id);
+        if ($order === null) {
+            return ResponseEnvelope::notFound('Đơn hàng');
+        }
+
+        $refundable = max(0, (int) ($order['paid_amount'] ?? 0));
+        if ($refundAmount > $refundable) {
+            return ResponseEnvelope::error([
+                [
+                    'code'    => 'validation_error',
+                    'field'   => 'refund_amount',
+                    'message' => 'Số tiền hoàn vượt quá số tiền khách đã thanh toán',
+                ],
             ], 422);
         }
 
@@ -221,6 +258,10 @@ final class OrderActionController
             return ResponseEnvelope::error([
                 ['code' => 'illegal_transition', 'field' => 'status', 'message' => $e->getMessage()],
             ], 409);
+        } catch (PaymentException|OrderException $e) {
+            return ResponseEnvelope::error([
+                ['code' => 'validation_error', 'field' => 'refund_amount', 'message' => $e->getMessage()],
+            ], 422);
         }
     }
 }

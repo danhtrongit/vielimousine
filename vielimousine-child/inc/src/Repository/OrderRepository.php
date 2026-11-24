@@ -3,6 +3,9 @@ declare(strict_types=1);
 
 namespace Vie\Repository;
 
+use Vie\Schema\SchemaManager;
+use Vie\Support\QueryBuilder;
+
 final class OrderRepository extends AbstractRepository
 {
     protected function tableName(): string
@@ -34,7 +37,7 @@ final class OrderRepository extends AbstractRepository
             'customer_note', 'internal_note',
             'pickup', 'dropoff',
             'subtotal', 'discount', 'tax', 'total', 'cost_total', 'profit_total',
-            'currency', 'coupon_id', 'coupon_code',
+            'currency', 'coupon_id', 'coupon_code', 'booking_quote_id',
             'payment_status', 'paid_amount', 'paid_at',
             'partner_payment_status',
             'invoice_number', 'voucher_code',
@@ -63,10 +66,11 @@ final class OrderRepository extends AbstractRepository
             'total'           => 'float',
             'cost_total'      => 'float',
             'profit_total'    => 'float',
-            'hotel_subtotal'  => 'float',
-            'ticket_subtotal' => 'float',
-            'coupon_id'       => 'int',
-            'paid_amount'     => 'float',
+            'hotel_subtotal'   => 'float',
+            'ticket_subtotal'  => 'float',
+            'coupon_id'        => 'int',
+            'booking_quote_id' => 'int',
+            'paid_amount'      => 'float',
             'created_by'      => 'int',
             'draft_payload'   => 'json',
         ];
@@ -95,15 +99,71 @@ final class OrderRepository extends AbstractRepository
             'status'         => ['type' => 'in',        'column' => 'status'],
             'payment_status' => ['type' => 'in',        'column' => 'payment_status'],
             'source'         => ['type' => 'in',        'column' => 'source'],
-            'sales_user_id'  => ['type' => 'exact',     'column' => 'sales_user_id'],
-            'customer_id'    => ['type' => 'exact',     'column' => 'customer_id'],
-            'date_from'      => ['type' => 'date_from', 'column' => 'created_at'],
+            'sales_user_id'    => ['type' => 'exact',     'column' => 'sales_user_id'],
+            'customer_id'      => ['type' => 'exact',     'column' => 'customer_id'],
+            'booking_quote_id' => ['type' => 'exact',     'column' => 'booking_quote_id'],
+            'date_from'        => ['type' => 'date_from', 'column' => 'created_at'],
             'date_to'        => ['type' => 'date_to',   'column' => 'created_at'],
             'checkin_from'   => ['type' => 'date_from', 'column' => 'checkin'],
             'checkin_to'     => ['type' => 'date_to',   'column' => 'checkin'],
             'q'              => ['type' => 'search'],
             'id__in'         => ['type' => 'in',        'column' => 'id'],
         ];
+    }
+
+    /**
+     * Validate and parse a `hotel_ids` filter (comma-separated positive ints or array of positive ints).
+     *
+     * @return array{applied:bool,valid:bool,ids:list<int>}
+     */
+    public static function parseHotelIds(mixed $raw): array
+    {
+        return PaymentLogRepository::parseHotelIds($raw);
+    }
+
+    protected function applyFilters(QueryBuilder $qb, array $params): array
+    {
+        $applied = parent::applyFilters($qb, $params);
+
+        if (array_key_exists('hotel_ids', $params)) {
+            $parsed = self::parseHotelIds($params['hotel_ids']);
+            if ($parsed['applied']) {
+                if (!$parsed['valid']) {
+                    throw new RepositoryException('hotel_ids filter must be comma-separated positive integers');
+                }
+                $orderIds = $this->findOrderIdsByHotelIds($parsed['ids']);
+                $qb->whereIn('id', $orderIds);
+                $applied['hotel_ids'] = $parsed['ids'];
+            }
+        }
+
+        return $applied;
+    }
+
+    /**
+     * @param list<int> $hotelIds
+     * @return list<int>
+     */
+    private function findOrderIdsByHotelIds(array $hotelIds): array
+    {
+        if ($hotelIds === []) {
+            return [];
+        }
+
+        global $wpdb;
+        $itemTbl = $wpdb->prefix . 'vie_order_item';
+        $place   = implode(',', array_fill(0, count($hotelIds), '%d'));
+        $sql     = "SELECT DISTINCT order_id FROM {$itemTbl} WHERE hotel_id IN ({$place})";
+        $rows    = $wpdb->get_results($wpdb->prepare($sql, ...$hotelIds), ARRAY_A) ?: [];
+
+        $orderIds = [];
+        foreach ($rows as $row) {
+            $oid = (int) ($row['order_id'] ?? 0);
+            if ($oid > 0) {
+                $orderIds[] = $oid;
+            }
+        }
+        return $orderIds;
     }
 
     public function all(array $params = []): array
@@ -129,18 +189,24 @@ final class OrderRepository extends AbstractRepository
 
     /**
      * Gắn cột tổng hợp từ vie_order_item cho mỗi order row:
-     * hotel_names, hotel_subtotal, ticket_subtotal — 1 grouped query cho cả page.
+     * hotel_ids (int[]), hotel_names, hotel_subtotal, ticket_subtotal — batched queries cho cả page (không N+1).
      */
     public function attachItemAggregates(array $rows): array
     {
+        if ($rows === []) {
+            return [];
+        }
+
         $orderIds = [];
         foreach ($rows as $row) {
-            if (isset($row['id'])) {
-                $orderIds[] = (int) $row['id'];
+            $oid = (int) ($row['id'] ?? 0);
+            if ($oid > 0 && !in_array($oid, $orderIds, true)) {
+                $orderIds[] = $oid;
             }
         }
 
         $aggregates = [];
+        $hotelIdMap = [];
         if ($orderIds !== []) {
             global $wpdb;
             $itemTbl  = $wpdb->prefix . 'vie_order_item';
@@ -165,10 +231,22 @@ final class OrderRepository extends AbstractRepository
                     'ticket_subtotal' => (float) $ar['ticket_subtotal'],
                 ];
             }
+
+            $idSql  = "SELECT DISTINCT order_id, hotel_id FROM {$itemTbl} WHERE order_id IN ({$place}) AND hotel_id > 0 ORDER BY order_id ASC, hotel_id ASC";
+            $idRows = $wpdb->get_results($wpdb->prepare($idSql, ...$orderIds), ARRAY_A) ?: [];
+            foreach ($idRows as $ir) {
+                $oid = (int) ($ir['order_id'] ?? 0);
+                $hid = (int) ($ir['hotel_id'] ?? 0);
+                if ($oid > 0 && $hid > 0) {
+                    $hotelIdMap[$oid][] = $hid;
+                }
+            }
         }
 
         foreach ($rows as &$row) {
-            $agg = $aggregates[(int) ($row['id'] ?? 0)] ?? null;
+            $oid                    = (int) ($row['id'] ?? 0);
+            $agg                    = $aggregates[$oid] ?? null;
+            $row['hotel_ids']       = $hotelIdMap[$oid] ?? [];
             $row['hotel_names']     = $agg['hotel_names'] ?? '';
             $row['hotel_subtotal']  = $agg['hotel_subtotal'] ?? 0.0;
             $row['ticket_subtotal'] = $agg['ticket_subtotal'] ?? 0.0;
@@ -210,6 +288,202 @@ final class OrderRepository extends AbstractRepository
 
         $params['__force_empty'] = true;
         return $params;
+    }
+
+    public function create(array $data): array
+    {
+        if (isset($data['booking_quote_id']) && (int) $data['booking_quote_id'] > 0) {
+            $qid     = (int) $data['booking_quote_id'];
+            $payload = is_array($data['draft_payload'] ?? null) ? $data['draft_payload'] : [];
+            $payload['booking_quote_id'] ??= $qid;
+            $payload['quote_id']         ??= $qid;
+            $data['draft_payload'] = $payload;
+
+            try {
+                return parent::create($data);
+            } catch (\Throwable $e) {
+                if (stripos($e->getMessage(), 'booking_quote_id') !== false) {
+                    unset($data['booking_quote_id']);
+                    return parent::create($data);
+                }
+                throw $e;
+            }
+        }
+
+        return parent::create($data);
+    }
+
+    public function update(int $id, array $data): array
+    {
+        if (isset($data['booking_quote_id']) && (int) $data['booking_quote_id'] > 0) {
+            $qid     = (int) $data['booking_quote_id'];
+            $payload = is_array($data['draft_payload'] ?? null) ? $data['draft_payload'] : null;
+            if ($payload !== null) {
+                $payload['booking_quote_id'] ??= $qid;
+                $payload['quote_id']         ??= $qid;
+                $data['draft_payload'] = $payload;
+            }
+
+            try {
+                return parent::update($id, $data);
+            } catch (\Throwable $e) {
+                if (stripos($e->getMessage(), 'booking_quote_id') !== false) {
+                    unset($data['booking_quote_id']);
+                    return parent::update($id, $data);
+                }
+                throw $e;
+            }
+        }
+
+        return parent::update($id, $data);
+    }
+
+    protected function castRow(array $row): array
+    {
+        $cast = parent::castRow($row);
+        if (empty($cast['booking_quote_id']) && is_array($cast['draft_payload'] ?? null)) {
+            $metaQid = (int) ($cast['draft_payload']['booking_quote_id'] ?? $cast['draft_payload']['quote_id'] ?? 0);
+            if ($metaQid > 0) {
+                $cast['booking_quote_id'] = $metaQid;
+            }
+        }
+        return $cast;
+    }
+
+    public function findForUpdate(int $id): ?array
+    {
+        global $wpdb;
+        $row = $wpdb->get_row(
+            $wpdb->prepare("SELECT * FROM {$this->table()} WHERE id = %d FOR UPDATE", $id),
+            ARRAY_A
+        );
+        return $row !== null ? $this->castRow($row) : null;
+    }
+
+    /**
+     * Tìm đơn hàng hoặc đơn nháp chưa hủy (`status <> 'cancelled'`) gắn với `booking_quote_id`
+     * (kiểm tra cả cột `booking_quote_id` lẫn `draft_payload` JSON cho nháp cũ).
+     */
+    public function findActiveByBookingQuoteId(int $quoteId, ?int $excludeOrderId = null, bool $forUpdate = false): ?array
+    {
+        if ($quoteId <= 0) {
+            return null;
+        }
+
+        global $wpdb;
+        // NEW-7: không bao giờ FOR UPDATE trên vie_order (fallback LIKE quét toàn bảng → next-key lock
+        // chặn mọi INSERT đơn, kể cả checkout public; gap lock trên idx_booking_quote_id cũng chặn
+        // INSERT các đơn booking_quote_id = NULL). Thay vào đó khoá đúng 1 dòng báo giá theo PK để
+        // tuần tự hoá việc chuyển cùng một báo giá; các truy vấn dưới đây là đọc thường, chạy SAU khi
+        // giành được khoá nên snapshot RR đã thấy đơn của giao dịch thắng trước đó.
+        if ($forUpdate) {
+            $this->lockBookingQuoteRow($quoteId);
+        }
+
+        // 1. Tra cứu trực tiếp trên cột booking_quote_id (nếu bảng đã nâng cấp schema 1.3.0).
+        //    wpdb thật trả null + last_error khi lỗi SQL (vd thiếu cột); stub test có thể ném lỗi.
+        $columnLookupFailed = false;
+        $hasLastError       = property_exists($wpdb, 'last_error');
+        $savedError         = $hasLastError ? (string) $wpdb->last_error : '';
+        if ($hasLastError) {
+            $wpdb->last_error = '';
+        }
+        $prevSuppress = method_exists($wpdb, 'suppress_errors') ? $wpdb->suppress_errors(true) : false;
+        try {
+            if ($excludeOrderId !== null && $excludeOrderId > 0) {
+                $sql = $wpdb->prepare(
+                    "SELECT * FROM {$this->table()} WHERE booking_quote_id = %d AND status <> %s AND id <> %d ORDER BY id ASC LIMIT 1",
+                    $quoteId,
+                    'cancelled',
+                    $excludeOrderId
+                );
+            } else {
+                $sql = $wpdb->prepare(
+                    "SELECT * FROM {$this->table()} WHERE booking_quote_id = %d AND status <> %s ORDER BY id ASC LIMIT 1",
+                    $quoteId,
+                    'cancelled'
+                );
+            }
+            $row = $wpdb->get_row($sql, ARRAY_A);
+            if ($hasLastError && (string) $wpdb->last_error !== '') {
+                $columnLookupFailed = true;
+            } elseif (is_array($row)) {
+                return $this->castRow($row);
+            }
+        } catch (\Throwable) {
+            // Fallback sang tìm theo draft_payload nếu bảng test/cũ chưa có cột booking_quote_id.
+            $columnLookupFailed = true;
+        } finally {
+            if (method_exists($wpdb, 'suppress_errors')) {
+                $wpdb->suppress_errors($prevSuppress);
+            }
+            if ($hasLastError && $columnLookupFailed) {
+                // Lỗi tra cột là lỗi dự kiến (schema cũ) → không để rò sang caller.
+                $wpdb->last_error = $savedError;
+            }
+        }
+
+        // Cột đã được backfill từ draft_payload (SchemaManager) và tra cứu cột chạy được →
+        // không cần quét LIKE toàn bảng (mỗi dòng danh sách báo giá / mỗi lượt xem public gọi hàm này).
+        if (!$columnLookupFailed && self::bookingQuoteBackfillDone()) {
+            return null;
+        }
+
+        // 2. Fallback cho đơn nháp/lịch sử lưu quote_id trong draft_payload JSON
+        //    (chỉ khi cột lỗi/thiếu hoặc backfill chưa xong).
+        $likeQuoteId = '%"quote_id":' . $quoteId . '%';
+        $likeBqId    = '%"booking_quote_id":' . $quoteId . '%';
+        $rows = $wpdb->get_results(
+            $wpdb->prepare(
+                "SELECT * FROM {$this->table()}
+                  WHERE status <> %s
+                    AND draft_payload IS NOT NULL
+                    AND (draft_payload LIKE %s OR draft_payload LIKE %s)
+                  ORDER BY id ASC",
+                'cancelled',
+                $likeQuoteId,
+                $likeBqId
+            ),
+            ARRAY_A
+        ) ?: [];
+
+        foreach ($rows as $candidate) {
+            $cid = (int) ($candidate['id'] ?? 0);
+            if ($excludeOrderId !== null && $excludeOrderId > 0 && $cid === $excludeOrderId) {
+                continue;
+            }
+            $cast    = $this->castRow($candidate);
+            $metaQid = (int) ($cast['booking_quote_id'] ?? $cast['draft_payload']['booking_quote_id'] ?? $cast['draft_payload']['quote_id'] ?? 0);
+            if ($metaQid === $quoteId) {
+                return $cast;
+            }
+        }
+
+        return null;
+    }
+
+    private static function bookingQuoteBackfillDone(): bool
+    {
+        return function_exists('get_option')
+            && get_option(SchemaManager::ORDER_BOOKING_QUOTE_BACKFILL_OPTION) === 'done';
+    }
+
+    /**
+     * Khoá dòng vie_booking_quote theo PK trong TX hiện tại (serialize tạo đơn/nháp cho cùng báo giá).
+     *
+     * @throws RepositoryException khi truy vấn khoá lỗi (vd lock wait timeout) — không âm thầm bỏ qua.
+     */
+    private function lockBookingQuoteRow(int $quoteId): void
+    {
+        global $wpdb;
+        $wpdb->last_error = '';
+        $wpdb->get_var($wpdb->prepare(
+            "SELECT id FROM {$wpdb->prefix}vie_booking_quote WHERE id = %d FOR UPDATE",
+            $quoteId
+        ));
+        if ((string) ($wpdb->last_error ?? '') !== '') {
+            throw new RepositoryException('Booking quote lock failed');
+        }
     }
 
     public function findByCode(string $code): ?array

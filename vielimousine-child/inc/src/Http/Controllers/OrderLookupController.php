@@ -38,7 +38,10 @@ final class OrderLookupController
         $orderRepo = Container::get(OrderRepository::class);
         $order     = $orderRepo->findByCode($code);
 
-        if ($order === null || $order['customer_phone'] !== $phone) {
+        $storedPhone = $order !== null
+            ? CustomerRepository::normalizePhone((string) ($order['customer_phone'] ?? ''))
+            : '';
+        if ($order === null || ($order['status'] ?? '') === 'draft' || $storedPhone === '' || $storedPhone !== $phone) {
             return ResponseEnvelope::notFound('Đơn hàng');
         }
 
@@ -85,8 +88,15 @@ final class OrderLookupController
         }
 
         // Keep the transfer memo tied to the stable order code so the webhook can match it.
+        $nonPayableStatuses        = ['cancelled', 'no_show', 'completed', 'draft'];
+        $nonPayablePaymentStatuses = ['paid', 'refunded'];
+        $isPayable = !in_array((string) ($order['status'] ?? ''), $nonPayableStatuses, true)
+            && !in_array((string) ($order['payment_status'] ?? ''), $nonPayablePaymentStatuses, true);
+
         $bankTransfer = null;
-        $remaining = max(0, (int) $order['total'] - (int) $order['paid_amount']);
+        $remaining = $isPayable
+            ? max(0, (int) $order['total'] - (int) $order['paid_amount'])
+            : 0;
         if ($remaining > 0) {
             try {
                 $bankTransfer = Container::get(BankTransferInstructions::class)
@@ -96,29 +106,51 @@ final class OrderLookupController
             }
         }
 
+        $maskedEmail = self::maskEmail(isset($order['customer_email']) ? (string) $order['customer_email'] : null);
+
         return ResponseEnvelope::success([
-            'code'           => $order['code'],
-            'status'         => $order['status'],
-            'payment_status' => $order['payment_status'],
-            'source'         => $order['source'],
-            'checkin'        => $order['checkin'],
-            'checkout'       => $order['checkout'],
-            'nights'         => $order['nights'],
-            'adults'         => $order['adults'],
-            'children'       => $order['children'],
-            'subtotal'       => $order['subtotal'],
-            'discount'       => $order['discount'],
-            'total'          => $order['total'],
-            'paid_amount'    => $order['paid_amount'],
-            'amount_due'     => $remaining,
-            'currency'       => $order['currency'],
-            'customer_name'  => $order['customer_name'],
-            'customer_phone' => $order['customer_phone'],
-            'pickup'         => is_array($order['pickup'] ?? null) ? $order['pickup'] : null,
-            'dropoff'        => is_array($order['dropoff'] ?? null) ? $order['dropoff'] : null,
-            'customer_vat'   => is_array($order['customer_vat'] ?? null) ? $order['customer_vat'] : null,
-            'bank_transfer'  => $bankTransfer,
-            'items'          => $publicItems,
+            'code'                  => $order['code'],
+            'status'                => $order['status'],
+            'payment_status'        => $order['payment_status'],
+            'source'                => $order['source'],
+            'checkin'               => $order['checkin'],
+            'checkout'              => $order['checkout'],
+            'nights'                => $order['nights'],
+            'adults'                => $order['adults'],
+            'children'              => $order['children'],
+            'subtotal'              => $order['subtotal'],
+            'discount'              => $order['discount'],
+            'total'                 => $order['total'],
+            'paid_amount'           => $order['paid_amount'],
+            'amount_due'            => $remaining,
+            'currency'              => $order['currency'],
+            'customer_name'         => $order['customer_name'],
+            'customer_phone'        => $order['customer_phone'],
+            'customer_email'        => $maskedEmail,
+            'customer_email_masked' => $maskedEmail,
+            'has_customer_email'    => $maskedEmail !== null,
+            'pickup'                => is_array($order['pickup'] ?? null) ? $order['pickup'] : null,
+            'dropoff'               => is_array($order['dropoff'] ?? null) ? $order['dropoff'] : null,
+            'customer_vat'          => is_array($order['customer_vat'] ?? null) ? $order['customer_vat'] : null,
+            'bank_transfer'         => $bankTransfer,
+            'items'                 => $publicItems,
         ]);
+    }
+
+    private static function maskEmail(?string $email): ?string
+    {
+        $email = trim((string) ($email ?? ''));
+        if ($email === '' || !str_contains($email, '@')) {
+            return null;
+        }
+        [$local, $domain] = explode('@', $email, 2);
+        if ($local === '' || $domain === '') {
+            return null;
+        }
+        $visible = mb_strlen($local, 'UTF-8') <= 2
+            ? mb_substr($local, 0, 1, 'UTF-8')
+            : mb_substr($local, 0, 2, 'UTF-8');
+
+        return $visible . '***@' . $domain;
     }
 }

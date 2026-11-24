@@ -42,7 +42,7 @@ final class CustomerController
 
     public static function store(\WP_REST_Request $request): \WP_REST_Response
     {
-        $data = $request->get_json_params();
+        $data = self::normalizePhoneInput($request->get_json_params() ?? []);
         $v    = Validator::validate($data, CustomerValidation::createRules());
 
         if ($v->fails()) {
@@ -64,7 +64,7 @@ final class CustomerController
             return ResponseEnvelope::notFound('Customer');
         }
 
-        $data = $request->get_json_params();
+        $data = self::normalizePhoneInput($request->get_json_params() ?? []);
         $v    = Validator::validate($data, CustomerValidation::updateRules($id));
 
         if ($v->fails()) {
@@ -85,8 +85,29 @@ final class CustomerController
             return ResponseEnvelope::notFound('Customer');
         }
 
+        if ($repo->countOrders($id) > 0) {
+            return ResponseEnvelope::error([
+                ['code' => 'customer_in_use', 'field' => null, 'message' => 'Không thể xóa khách hàng đã có đơn hàng'],
+            ], 409);
+        }
+
         $repo->delete($id);
 
         return new \WP_REST_Response(null, 204);
+    }
+
+    private static function normalizePhoneInput(mixed $data): array
+    {
+        if (!is_array($data)) {
+            return [];
+        }
+        if (isset($data['phone']) && is_string($data['phone'])) {
+            $trimmed = trim($data['phone']);
+            if ($trimmed !== '' && preg_match('/^[0-9+\-\s().]+$/', $trimmed) === 1) {
+                $normalized    = CustomerRepository::normalizePhone($trimmed);
+                $data['phone'] = $normalized !== '' ? $normalized : '!';
+            }
+        }
+        return $data;
     }
 }

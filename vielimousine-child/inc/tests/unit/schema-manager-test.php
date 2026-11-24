@@ -262,5 +262,174 @@ $stored = get_option('vie_schema_versions');
 $assert('malformed version option is repaired from production schemas',
     is_array($stored) && $stored === $versions && count($wpdb->ddl) >= count($versions));
 
+/** Adds a real SQLite vie_order table so the booking_quote_id backfill runs actual SQL. */
+class schemaBackfillWpdb extends wpdb
+{
+    /** @var list<string> */
+    public array $queries = [];
+    /** Substring of SQL that should fail like a MySQL error (null/false + last_error). */
+    public ?string $failSqlContaining = null;
+
+    public function __construct(public PDO $pdo, string $prefix = 'wp_')
+    {
+        parent::__construct($prefix);
+        $pdo->setAttribute(PDO::ATTR_ERRMODE, PDO::ERRMODE_EXCEPTION);
+        $pdo->setAttribute(PDO::ATTR_DEFAULT_FETCH_MODE, PDO::FETCH_ASSOC);
+    }
+
+    public function prepare(string $sql, mixed ...$arguments): string
+    {
+        $index = 0;
+        return (string) preg_replace_callback('/%([ds])/', function (array $m) use (&$index, $arguments): string {
+            if (!array_key_exists($index, $arguments)) {
+                throw new RuntimeException('Missing SQL argument');
+            }
+            $value = $arguments[$index++];
+            return $m[1] === 'd' ? (string) (int) $value : $this->pdo->quote((string) $value);
+        }, $sql);
+    }
+
+    public function get_results(string $sql, string $output = 'ARRAY_A'): ?array
+    {
+        unset($output);
+        $this->queries[] = $sql;
+        if ($this->failSqlContaining !== null && str_contains($sql, $this->failSqlContaining)) {
+            $this->last_error = 'simulated SELECT failure';
+            return null;
+        }
+        try {
+            $this->last_error = '';
+            return $this->pdo->query($sql)->fetchAll();
+        } catch (Throwable $e) {
+            $this->last_error = $e->getMessage();
+            return null;
+        }
+    }
+
+    public function query(string $sql): int|false
+    {
+        $this->queries[] = $sql;
+        if ($this->failSqlContaining !== null && str_contains($sql, $this->failSqlContaining)) {
+            $this->last_error = 'simulated UPDATE failure';
+            return false;
+        }
+        try {
+            $this->last_error = '';
+            return (int) $this->pdo->exec($sql);
+        } catch (Throwable $e) {
+            $this->last_error = $e->getMessage();
+            return false;
+        }
+    }
+}
+
+/** @param list<array{0:?int,1:?string}> $rows [booking_quote_id, draft_payload] */
+function schemaBackfillFixture(array $rows, bool $withColumn = true): schemaBackfillWpdb
+{
+    $base = schemaTestFixture();
+    $pdo  = new PDO('sqlite::memory:');
+    $pdo->exec($withColumn
+        ? 'CREATE TABLE wp_vie_order (id INTEGER PRIMARY KEY AUTOINCREMENT, booking_quote_id INTEGER DEFAULT NULL, draft_payload TEXT DEFAULT NULL)'
+        : 'CREATE TABLE wp_vie_order (id INTEGER PRIMARY KEY AUTOINCREMENT, draft_payload TEXT DEFAULT NULL)');
+    $pdo->beginTransaction();
+    $insert = $withColumn
+        ? $pdo->prepare('INSERT INTO wp_vie_order (booking_quote_id, draft_payload) VALUES (?, ?)')
+        : $pdo->prepare('INSERT INTO wp_vie_order (draft_payload) VALUES (?)');
+    foreach ($rows as [$quoteId, $payload]) {
+        $insert->execute($withColumn ? [$quoteId, $payload] : [$payload]);
+    }
+    $pdo->commit();
+    $wpdb = new schemaBackfillWpdb($pdo);
+    $wpdb->tables = $base->tables;
+    $GLOBALS['wpdb'] = $wpdb;
+    $GLOBALS['schema_test_options']['vie_order_booking_quote_id_v1'] = 'done';
+    $GLOBALS['schema_test_options']['vie_normalize_phones_v1'] = 'done';
+    return $wpdb;
+}
+
+/** @return array<int,?int> id => booking_quote_id */
+function schemaBackfillColumn(schemaBackfillWpdb $wpdb): array
+{
+    $out = [];
+    foreach ($wpdb->pdo->query('SELECT id, booking_quote_id FROM wp_vie_order ORDER BY id')->fetchAll() as $row) {
+        $out[(int) $row['id']] = $row['booking_quote_id'] === null ? null : (int) $row['booking_quote_id'];
+    }
+    return $out;
+}
+
+$backfillFlag = SchemaManager::ORDER_BOOKING_QUOTE_BACKFILL_OPTION;
+$assert('backfill flag is registered with the one-shot migration options (reset on restore)',
+    in_array($backfillFlag, SchemaManager::MIGRATION_OPTIONS, true));
+
+$previousErrorLog = ini_set('error_log', '/dev/null');
+
+$legacyRows = [
+    [null, '{"quote_id":11,"wizard":{"step":3}}'],          // 1 -> 11
+    [null, '{"booking_quote_id":"12","quote_id":99}'],      // 2 -> 12 (booking_quote_id wins)
+    [null, '{"wizard":{"quote_id":13}}'],                   // 3 nested only -> stays NULL
+    [null, null],                                           // 4 no payload -> NULL
+    [50,   '{"quote_id":51}'],                              // 5 already linked -> unchanged
+    [null, 'not json quote_id'],                            // 6 invalid JSON -> NULL
+    [null, '{"quote_id":0}'],                               // 7 non-positive -> NULL
+];
+for ($i = 0; $i < 1100; $i++) {                            // 8..1107 -> spans three 500-row batches
+    $legacyRows[] = [null, '{"quote_id":' . (1000 + $i) . '}'];
+}
+$wpdb = schemaBackfillFixture($legacyRows);
+SchemaManager::install();
+$column = schemaBackfillColumn($wpdb);
+$batchedSelects = array_values(array_filter($wpdb->queries, static fn(string $q): bool =>
+    str_contains($q, 'SELECT id, draft_payload') && str_contains($q, 'LIMIT 500')));
+$assert('backfill copies top-level booking_quote_id / quote_id from draft_payload into the column',
+    $column[1] === 11 && $column[2] === 12 && $column[5] === 50);
+$assert('backfill leaves nested, empty, invalid or non-positive payload links NULL',
+    $column[3] === null && $column[4] === null && $column[6] === null && $column[7] === null);
+$assert('backfill pages through every legacy row in 500-row keyset batches',
+    $column[8] === 1000 && $column[1107] === 2099 && count($batchedSelects) === 3
+    && str_contains($batchedSelects[1], 'id > 502') && str_contains($batchedSelects[2], 'id > 1002'));
+$assert('backfill uses no JSON SQL functions',
+    !array_filter($wpdb->queries, static fn(string $q): bool => stripos($q, 'JSON_') !== false));
+$assert('successful backfill marks its flag done (not autoloaded)',
+    get_option($backfillFlag) === 'done'
+    && in_array([$backfillFlag, 'done', false], $GLOBALS['schema_test_updates'], true));
+$queriesAfterFirst = count($wpdb->queries);
+schemaTestResetRunFlag();
+SchemaManager::install();
+$assert('completed backfill is not re-run', count($wpdb->queries) === $queriesAfterFirst);
+
+$wpdb = schemaBackfillFixture([[null, '{"quote_id":21}'], [null, '{"quote_id":22}']]);
+$wpdb->failSqlContaining = 'UPDATE';
+SchemaManager::install();
+$assert('failed UPDATE leaves the backfill flag unset',
+    get_option($backfillFlag) !== 'done'
+    && !in_array($backfillFlag, array_column($GLOBALS['schema_test_updates'], 0), true));
+$assert('failed backfill restores error suppression', $wpdb->errorsSuppressed === false);
+$wpdb->failSqlContaining = null;
+schemaTestResetRunFlag();
+SchemaManager::install();
+$column = schemaBackfillColumn($wpdb);
+$assert('backfill retries after a failure and then completes',
+    $column[1] === 21 && $column[2] === 22 && get_option($backfillFlag) === 'done');
+
+$wpdb = schemaBackfillFixture([[null, '{"quote_id":31}']]);
+$wpdb->failSqlContaining = 'SELECT id, draft_payload';
+SchemaManager::install();
+$assert('failed batch SELECT leaves the backfill flag unset', get_option($backfillFlag) !== 'done');
+
+$wpdb = schemaBackfillFixture([[null, '{"quote_id":41}']], false);
+SchemaManager::install();
+$assert('missing booking_quote_id column (SQL error) leaves the backfill flag unset',
+    get_option($backfillFlag) !== 'done' && $wpdb->last_error !== '');
+
+$wpdb = schemaBackfillFixture([[null, '{"quote_id":51}']]);
+unset($GLOBALS['schema_test_options']['vie_order_booking_quote_id_v1']);
+$wpdb->queries = [];
+schemaTestResetRunFlag();
+(new ReflectionMethod(SchemaManager::class, 'backfillOrderBookingQuoteId'))->invoke(null);
+$assert('backfill waits for the booking_quote_id column migration',
+    $wpdb->queries === [] && get_option($backfillFlag) !== 'done');
+
+ini_set('error_log', $previousErrorLog === false ? '' : $previousErrorLog);
+
 echo "\n--- Schema manager: {$passed} passed, {$failed} failed ---\n";
 exit($failed === 0 ? 0 : 1);

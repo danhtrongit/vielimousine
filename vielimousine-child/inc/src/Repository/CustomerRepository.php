@@ -54,12 +54,61 @@ final class CustomerRepository extends AbstractRepository
 
     public function findByPhone(string $phone): ?array
     {
+        $normalized = self::normalizePhone($phone);
+        if ($normalized === '') {
+            return null;
+        }
+
         global $wpdb;
+        $candidates = self::phoneLookupCandidates($normalized);
+        $placeholders = implode(', ', array_fill(0, count($candidates), '%s'));
+
+        // 1. Fast indexed lookup across canonical & legacy unspaced representations (0xxx / +84xxx / 84xxx).
+        $params = array_merge($candidates, [$normalized]);
         $row = $wpdb->get_row(
-            $wpdb->prepare("SELECT * FROM {$this->table()} WHERE phone = %s LIMIT 1", $phone),
+            $wpdb->prepare(
+                "SELECT * FROM {$this->table()}
+                  WHERE phone IN ({$placeholders})
+                  ORDER BY CASE WHEN phone = %s THEN 0 ELSE 1 END, id ASC
+                  LIMIT 1",
+                ...$params
+            ),
             ARRAY_A
         );
-        return $row !== null ? $this->castRow($row) : null;
+        if ($row !== null) {
+            return $this->castRow($row);
+        }
+
+        // 2. Fallback for legacy rows containing spaces or punctuation (e.g. '+84 90 123 4567', '090-123-4567').
+        $cleanExpr = "REPLACE(REPLACE(REPLACE(REPLACE(REPLACE(TRIM(phone), ' ', ''), '-', ''), '.', ''), '(', ''), ')', '')";
+        $rows = $wpdb->get_results(
+            $wpdb->prepare(
+                "SELECT * FROM {$this->table()}
+                  WHERE {$cleanExpr} IN ({$placeholders})
+                  ORDER BY id ASC",
+                ...$candidates
+            ),
+            ARRAY_A
+        ) ?: [];
+
+        foreach ($rows as $candidateRow) {
+            if (self::normalizePhone((string) ($candidateRow['phone'] ?? '')) === $normalized) {
+                return $this->castRow($candidateRow);
+            }
+        }
+
+        return null;
+    }
+
+    /**
+     * @return string[]
+     */
+    public static function phoneLookupCandidates(string $normalized): array
+    {
+        if (preg_match('/^0(\d{9})$/', $normalized, $m) === 1) {
+            return ['0' . $m[1], '+84' . $m[1], '84' . $m[1]];
+        }
+        return [$normalized];
     }
 
     public function findOrCreateByPhone(string $phone, array $data): array
@@ -94,11 +143,32 @@ final class CustomerRepository extends AbstractRepository
         $phone   = trim($phone);
         $hasPlus = str_starts_with($phone, '+');
         $digits  = preg_replace('/\D+/', '', $phone) ?? '';
+        if ($digits === '') {
+            return '';
+        }
+        if (preg_match('/^84(\d{9})$/', $digits, $m) === 1) {
+            return '0' . $m[1];
+        }
         return $hasPlus ? '+' . $digits : $digits;
     }
 
+    public function countOrders(int $customerId): int
+    {
+        if ($customerId <= 0) {
+            return 0;
+        }
+        global $wpdb;
+        $orderTbl = $wpdb->prefix . 'vie_order';
+        return (int) $wpdb->get_var(
+            $wpdb->prepare(
+                "SELECT COUNT(*) FROM {$orderTbl} WHERE customer_id = %d",
+                $customerId
+            )
+        );
+    }
+
     /**
-     * Đếm đơn của customer từ `vie_order` (loại trừ đơn đã hủy),
+     * Đếm đơn của customer từ `vie_order` (loại trừ đơn đã hủy, nháp, hoặc no-show),
      * cập nhật cột `booking_count` và trả về số mới.
      */
     public function recomputeBookingCount(int $customerId): int
@@ -110,7 +180,7 @@ final class CustomerRepository extends AbstractRepository
         $orderTbl = $wpdb->prefix . 'vie_order';
         $count = (int) $wpdb->get_var(
             $wpdb->prepare(
-                "SELECT COUNT(*) FROM {$orderTbl} WHERE customer_id = %d AND status NOT IN ('cancelled', 'draft')",
+                "SELECT COUNT(*) FROM {$orderTbl} WHERE customer_id = %d AND status NOT IN ('cancelled', 'draft', 'no_show')",
                 $customerId
             )
         );
@@ -137,7 +207,7 @@ final class CustomerRepository extends AbstractRepository
                 LEFT JOIN (
                     SELECT customer_id, COUNT(*) AS cnt
                       FROM {$orderTbl}
-                     WHERE status NOT IN ('cancelled', 'draft')
+                     WHERE status NOT IN ('cancelled', 'draft', 'no_show')
                      GROUP BY customer_id
                 ) AS o ON o.customer_id = c.id
                    SET c.booking_count = COALESCE(o.cnt, 0)";

@@ -5,7 +5,7 @@ namespace Vie\Schema;
 
 final class OrderSchema
 {
-    public const VERSION = '1.2.0';
+    public const VERSION = '1.3.0';
 
     public static function install(\wpdb $wpdb): void
     {
@@ -42,6 +42,7 @@ final class OrderSchema
             currency CHAR(3) NOT NULL DEFAULT 'VND',
             coupon_id BIGINT UNSIGNED DEFAULT NULL,
             coupon_code VARCHAR(50) DEFAULT NULL,
+            booking_quote_id BIGINT UNSIGNED DEFAULT NULL,
             payment_status VARCHAR(20) NOT NULL DEFAULT 'pending',
             paid_amount DECIMAL(12,0) NOT NULL DEFAULT 0,
             paid_at DATETIME DEFAULT NULL,
@@ -67,6 +68,7 @@ final class OrderSchema
             KEY idx_customer_id (customer_id),
             KEY idx_customer_phone (customer_phone),
             KEY idx_sales_user_id (sales_user_id),
+            KEY idx_booking_quote_id (booking_quote_id),
             KEY idx_source (source),
             KEY idx_checkin (checkin),
             KEY idx_created_at (created_at),
