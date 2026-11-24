@@ -22,7 +22,7 @@ final class SepayWebhookEventSchema
             error_message VARCHAR(500) DEFAULT NULL,
             created_at DATETIME NOT NULL,
             updated_at DATETIME NOT NULL,
-            PRIMARY KEY (id),
+            PRIMARY KEY  (id),
             UNIQUE KEY uniq_sepay_id (sepay_id),
             KEY idx_status_updated (status, updated_at),
             KEY idx_object_code (object_code)

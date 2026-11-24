@@ -4,6 +4,7 @@ declare(strict_types=1);
 namespace Vie\Service\Payment;
 
 use Vie\DTO\PaymentRequest;
+use Vie\Validation\Schemas\PaymentEntryValidation;
 
 final class PaymentService
 {
@@ -30,6 +31,41 @@ final class PaymentService
             throw new PaymentException("Phương thức không hợp lệ: {$req->method}");
         }
 
-        return $this->ledger->record($req);
+        $paidAt = $req->paidAt;
+        if ($paidAt === null || trim($paidAt) === '') {
+            $paidAt = function_exists('current_time') ? current_time('mysql') : date('Y-m-d H:i:s');
+        } else {
+            $normalizedPaidAt = class_exists(PaymentEntryValidation::class)
+                ? PaymentEntryValidation::normalizePaidAt($paidAt)
+                : $paidAt;
+            if ($normalizedPaidAt === null) {
+                throw new PaymentException('Thời gian thanh toán không đúng định dạng hợp lệ');
+            }
+            $paidAt = $normalizedPaidAt;
+        }
+
+        $createdBy = $req->createdBy;
+        if ($createdBy === null && function_exists('get_current_user_id')) {
+            $uid = (int) get_current_user_id();
+            $createdBy = $uid > 0 ? $uid : null;
+        }
+
+        if ($paidAt !== $req->paidAt || $createdBy !== $req->createdBy) {
+            $req = new PaymentRequest(
+                orderId:        $req->orderId,
+                type:           $req->type,
+                amount:         $req->amount,
+                method:         $req->method,
+                gateway:        $req->gateway,
+                transactionId:  $req->transactionId,
+                note:           $req->note,
+                paidAt:         $paidAt,
+                createdBy:      $createdBy,
+                rawPayload:     $req->rawPayload,
+                webhookEventId: $req->webhookEventId,
+            );
+        }
+
+        return $this->ledger->record($req, true);
     }
 }
