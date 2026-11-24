@@ -155,10 +155,10 @@ final class CouponBulkService
             'hotel_ids'            => self::nullableIdJson($template['hotel_ids'] ?? null),
             'room_ids'             => self::nullableIdJson($template['room_ids'] ?? null),
             'booking_types'        => self::nullableStringJson($template['booking_types'] ?? null),
-            'is_active'            => array_key_exists('is_active', $template)
+            'is_active'            => isset($template['is_active'])
                 ? (((bool) $template['is_active']) ? '1' : '0')
                 : '1',
-            'sales_only'           => array_key_exists('sales_only', $template)
+            'sales_only'           => isset($template['sales_only'])
                 ? (((bool) $template['sales_only']) ? '1' : '0')
                 : '0',
             'created_by'           => $actorUserId > 0 ? (string) $actorUserId : null,

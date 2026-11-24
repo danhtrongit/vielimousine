@@ -65,6 +65,26 @@ final class CouponRepository extends AbstractRepository
         ];
     }
 
+    public function create(array $data): array
+    {
+        return parent::create($this->normalizeBooleans($data));
+    }
+
+    public function update(int $id, array $data): array
+    {
+        return parent::update($id, $this->normalizeBooleans($data));
+    }
+
+    public function findForUpdate(int $id): ?array
+    {
+        global $wpdb;
+        $row = $wpdb->get_row(
+            $wpdb->prepare("SELECT * FROM {$this->table()} WHERE id = %d FOR UPDATE", $id),
+            ARRAY_A
+        );
+        return $row !== null ? $this->castRow($row) : null;
+    }
+
     public function findByCode(string $code): ?array
     {
         global $wpdb;
@@ -151,10 +171,64 @@ final class CouponRepository extends AbstractRepository
     }
 
     /**
+     * Giảm `used_count` an toàn (không bao giờ âm) khi giải phóng lượt dùng.
+     */
+    public function decrementUsed(int $id, int $by = 1): void
+    {
+        $step = max(1, $by);
+        global $wpdb;
+        $affected = $wpdb->query($wpdb->prepare(
+            "UPDATE {$this->table()}
+                SET used_count = CASE WHEN used_count >= %d THEN used_count - %d ELSE 0 END,
+                    updated_at = %s
+              WHERE id = %d",
+            $step,
+            $step,
+            current_time('mysql'),
+            $id
+        ));
+        if ($affected === false) {
+            throw new \RuntimeException('Coupon decrement failed: ' . $wpdb->last_error);
+        }
+    }
+
+    /**
+     * Đếm số bản ghi tham chiếu đến coupon từ `vie_order` và `vie_coupon_usage`.
+     */
+    public function countReferences(int $id): int
+    {
+        if ($id <= 0) {
+            return 0;
+        }
+        global $wpdb;
+        $orderTable = $wpdb->prefix . 'vie_order';
+        $usageTable = $wpdb->prefix . 'vie_coupon_usage';
+
+        $orderCount = (int) $wpdb->get_var(
+            $wpdb->prepare("SELECT COUNT(*) FROM {$orderTable} WHERE coupon_id = %d", $id)
+        );
+        $usageCount = (int) $wpdb->get_var(
+            $wpdb->prepare("SELECT COUNT(*) FROM {$usageTable} WHERE coupon_id = %d", $id)
+        );
+
+        return $orderCount + $usageCount;
+    }
+
+    /**
      * @deprecated Use incrementUsedAtomic() — không có guard, dễ vượt limit.
      */
     public function incrementUsed(int $id): void
     {
         $this->incrementUsedAtomic($id);
+    }
+
+    private function normalizeBooleans(array $data): array
+    {
+        foreach (['is_active', 'sales_only'] as $boolCol) {
+            if (array_key_exists($boolCol, $data) && $data[$boolCol] !== null) {
+                $data[$boolCol] = ((bool) $data[$boolCol]) ? 1 : 0;
+            }
+        }
+        return $data;
     }
 }

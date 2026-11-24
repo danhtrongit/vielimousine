@@ -66,6 +66,34 @@ final class CouponUsageRepository extends AbstractRepository
         return $this->findOrFail((int) $wpdb->insert_id);
     }
 
+    public function findByOrderId(int $orderId): array
+    {
+        if ($orderId <= 0) {
+            return [];
+        }
+        global $wpdb;
+        $rows = $wpdb->get_results(
+            $wpdb->prepare("SELECT * FROM {$this->table()} WHERE order_id = %d ORDER BY id ASC", $orderId),
+            ARRAY_A
+        );
+        return array_map([$this, 'castRow'], $rows ?: []);
+    }
+
+    public function deleteById(int $id): bool
+    {
+        if ($id <= 0) {
+            return false;
+        }
+        global $wpdb;
+        $affected = $wpdb->query(
+            $wpdb->prepare("DELETE FROM {$this->table()} WHERE id = %d", $id)
+        );
+        if ($affected === false) {
+            throw new RepositoryException("Delete failed: {$wpdb->last_error}");
+        }
+        return (int) $affected === 1;
+    }
+
     public function update(int $id, array $data): array
     {
         throw new RepositoryException('Coupon usage records cannot be updated');

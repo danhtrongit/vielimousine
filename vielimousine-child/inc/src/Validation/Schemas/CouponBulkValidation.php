@@ -6,6 +6,10 @@ namespace Vie\Validation\Schemas;
 use Vie\Service\Coupon\CouponBulkService;
 use Vie\Service\Coupon\CouponCodeGenerator;
 
+if (!class_exists(CouponValidation::class)) {
+    require_once __DIR__ . '/CouponValidation.php';
+}
+
 final class CouponBulkValidation
 {
     public static function rules(): array
@@ -21,7 +25,7 @@ final class CouponBulkValidation
             'template.description'           => 'nullable|string',
             'template.type'                  => 'required|string|in:percentage,fixed',
             'template.value'                 => 'required|float|min:0',
-            'template.min_order'             => 'nullable|float|min:0',
+            'template.min_order'             => 'float|min:0',
             'template.max_discount'          => 'nullable|float|min:0',
             'template.usage_limit'           => 'nullable|int|min:0',
             'template.usage_limit_per_user'  => 'nullable|int|min:0',
@@ -33,8 +37,8 @@ final class CouponBulkValidation
             'template.room_ids.*'            => 'required|int|exists:vie_room,id',
             'template.booking_types'         => 'nullable|array',
             'template.booking_types.*'       => 'required|string|in:room,combo',
-            'template.is_active'             => 'nullable|bool',
-            'template.sales_only'            => 'nullable|bool',
+            'template.is_active'             => 'bool',
+            'template.sales_only'            => 'bool',
         ];
     }
 
@@ -75,27 +79,7 @@ final class CouponBulkValidation
             ];
         }
 
-        if (($template['type'] ?? '') === 'percentage' && (float) ($template['value'] ?? 0) > 100) {
-            $errors[] = [
-                'code'    => 'validation_error',
-                'field'   => 'template.value',
-                'message' => 'Giảm theo phần trăm không được vượt 100',
-            ];
-        }
-
-        $from = $template['valid_from'] ?? null;
-        $to   = $template['valid_to']   ?? null;
-        if (is_string($from) && is_string($to) && $from !== '' && $to !== '') {
-            $fromTs = strtotime($from);
-            $toTs   = strtotime($to);
-            if ($fromTs !== false && $toTs !== false && $toTs < $fromTs) {
-                $errors[] = [
-                    'code'    => 'validation_error',
-                    'field'   => 'template.valid_to',
-                    'message' => 'Hiệu lực đến phải sau hiệu lực từ',
-                ];
-            }
-        }
+        $errors = array_merge($errors, CouponValidation::crossValidate($template, null, 'template.'));
 
         return $errors;
     }

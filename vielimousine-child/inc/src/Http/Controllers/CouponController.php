@@ -29,7 +29,7 @@ final class CouponController
         $row  = $repo->find((int) $request->get_param('id'));
 
         if ($row === null) {
-            return ResponseEnvelope::notFound('Coupon');
+            return ResponseEnvelope::notFound('Mã giảm giá');
         }
 
         return ResponseEnvelope::success($row);
@@ -37,15 +37,30 @@ final class CouponController
 
     public static function store(\WP_REST_Request $request): \WP_REST_Response
     {
-        $data = $request->get_json_params();
-        $v    = Validator::validate($data, CouponValidation::createRules());
+        $data = $request->get_json_params() ?? [];
+        if (!is_array($data)) {
+            $data = [];
+        }
+        unset($data['created_by']);
+        if (isset($data['code']) && is_string($data['code'])) {
+            $data['code'] = trim($data['code']);
+        }
 
+        $v = Validator::validate($data, CouponValidation::createRules());
         if ($v->fails()) {
             return ResponseEnvelope::error($v->errors(), 422);
         }
 
+        $clean = $v->validated();
+        $cross = CouponValidation::crossValidate($clean);
+        if ($cross !== []) {
+            return ResponseEnvelope::error($cross, 422);
+        }
+
+        $clean['created_by'] = (int) get_current_user_id() ?: null;
+
         $repo = Container::get(CouponRepository::class);
-        $row  = $repo->create($v->validated());
+        $row  = $repo->create($clean);
 
         return ResponseEnvelope::success($row, [], 201);
     }
@@ -55,18 +70,32 @@ final class CouponController
         $id   = (int) $request->get_param('id');
         $repo = Container::get(CouponRepository::class);
 
-        if ($repo->find($id) === null) {
-            return ResponseEnvelope::notFound('Coupon');
+        $existing = $repo->find($id);
+        if ($existing === null) {
+            return ResponseEnvelope::notFound('Mã giảm giá');
         }
 
-        $data = $request->get_json_params();
-        $v    = Validator::validate($data, CouponValidation::updateRules($id));
+        $data = $request->get_json_params() ?? [];
+        if (!is_array($data)) {
+            $data = [];
+        }
+        unset($data['created_by'], $data['used_count']);
+        if (isset($data['code']) && is_string($data['code'])) {
+            $data['code'] = trim($data['code']);
+        }
 
+        $v = Validator::validate($data, CouponValidation::updateRules($id));
         if ($v->fails()) {
             return ResponseEnvelope::error($v->errors(), 422);
         }
 
-        $row = $repo->update($id, $v->validated());
+        $clean = $v->validated();
+        $cross = CouponValidation::crossValidate($clean, $existing);
+        if ($cross !== []) {
+            return ResponseEnvelope::error($cross, 422);
+        }
+
+        $row = $repo->update($id, $clean);
 
         return ResponseEnvelope::success($row);
     }
@@ -77,7 +106,17 @@ final class CouponController
         $repo = Container::get(CouponRepository::class);
 
         if ($repo->find($id) === null) {
-            return ResponseEnvelope::notFound('Coupon');
+            return ResponseEnvelope::notFound('Mã giảm giá');
+        }
+
+        if ($repo->countReferences($id) > 0) {
+            return ResponseEnvelope::error([
+                [
+                    'code'    => 'coupon_in_use',
+                    'field'   => null,
+                    'message' => 'Không thể xóa mã giảm giá đã phát sinh đơn hàng — vui lòng chuyển sang trạng thái Vô hiệu.',
+                ],
+            ], 409);
         }
 
         $repo->delete($id);
