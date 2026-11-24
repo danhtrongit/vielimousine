@@ -13,6 +13,9 @@ use Vie\Support\NumberToText;
 
 final class InvoiceService
 {
+    private const ALLOC_LOCK_NAME    = 'vie_invoice_alloc';
+    private const ALLOC_LOCK_TIMEOUT = 5;
+
     public function __construct(
         private OrderRepository $orders,
         private OrderItemRepository $items,
@@ -20,52 +23,102 @@ final class InvoiceService
     ) {}
 
     /**
+     * Chặn cấp số / in hoá đơn cho đơn nháp hoặc đơn đã huỷ chưa từng có số hoá đơn.
+     * Cho phép in lại (kèm watermark ĐÃ HUỶ) nếu đơn đã huỷ nhưng đã được cấp số trước đó.
+     *
+     * @throws InvoiceNotAllowedException
+     */
+    public static function assertOrderInvoiceable(array $order): void
+    {
+        $status   = (string) ($order['status'] ?? '');
+        $existing = trim((string) ($order['invoice_number'] ?? ''));
+
+        if ($status === 'draft') {
+            throw new InvoiceNotAllowedException('Không thể xuất hoá đơn cho đơn nháp');
+        }
+        if ($status === 'cancelled' && $existing === '') {
+            throw new InvoiceNotAllowedException('Không thể cấp số hoá đơn mới cho đơn đã huỷ');
+        }
+    }
+
+    /**
      * Return order's invoice_number; allocate + persist if empty.
      *
-     * Khoá `LOCK TABLES vie_order WRITE` quanh `allocateNumber()` + `UPDATE`
-     * để đảm bảo số hoá đơn LIÊN TỤC, KHÔNG LỖ — yêu cầu pháp lý VN cho
-     * hoá đơn điện tử tự phát hành (NĐ 123/2020, TT 78).
-     *
-     * Race trước đây: 2 request đồng thời có thể `allocateNumber()` ra 2 số
-     * khác nhau nhưng chỉ 1 UPDATE thắng → số kia bị "lỗ" trong dải.
+     * Dùng MySQL advisory lock `GET_LOCK('vie_invoice_alloc', 5)` kết hợp
+     * `START TRANSACTION` + `SELECT ... FOR UPDATE` trên cả `vie_order` và
+     * `wp_options` (không dùng `LOCK TABLES` để tránh lỗi MySQL 1100 khi đọc/ghi
+     * `wp_options` và đảm bảo rollback toàn bộ nếu UPDATE thất bại — giữ dải số
+     * hoá đơn liên tục, không trùng, không lỗ theo NĐ 123/2020).
      */
     public function getOrAssignNumber(int $orderId): string
     {
         global $wpdb;
         $table = $wpdb->prefix . 'vie_order';
 
-        // Fast-path: nếu đã có số rồi, không cần LOCK.
-        $existing = (string) $wpdb->get_var(
-            $wpdb->prepare("SELECT invoice_number FROM {$table} WHERE id = %d", $orderId)
+        // Fast-path: kiểm tra trạng thái + trả ngay nếu đơn đã có số hoá đơn.
+        $row = $wpdb->get_row(
+            $wpdb->prepare("SELECT status, invoice_number FROM {$table} WHERE id = %d LIMIT 1", $orderId),
+            ARRAY_A
         );
+        if (!is_array($row)) {
+            throw new \RuntimeException("Order #{$orderId} not found");
+        }
+        self::assertOrderInvoiceable($row);
+
+        $existing = trim((string) ($row['invoice_number'] ?? ''));
         if ($existing !== '') {
             return $existing;
         }
 
-        $wpdb->query("LOCK TABLES {$table} WRITE");
-        try {
-            // Re-check sau khi lock: trong race, request kia có thể đã ghi số xong.
-            $existing = (string) $wpdb->get_var(
-                $wpdb->prepare("SELECT invoice_number FROM {$table} WHERE id = %d", $orderId)
-            );
-            if ($existing !== '') {
-                return $existing;
-            }
+        $locked = $wpdb->get_var(
+            $wpdb->prepare('SELECT GET_LOCK(%s, %d)', self::ALLOC_LOCK_NAME, self::ALLOC_LOCK_TIMEOUT)
+        );
+        if ((string) $locked !== '1' || (string) $wpdb->last_error !== '') {
+            throw new InvoiceLockException('Hệ thống đang cấp số hoá đơn khác, vui lòng thử lại sau giây lát');
+        }
 
-            $number = $this->settings->allocateNumber();
-            $result = $wpdb->query(
-                $wpdb->prepare(
-                    "UPDATE {$table} SET invoice_number = %s WHERE id = %d AND (invoice_number IS NULL OR invoice_number = '')",
-                    $number,
-                    $orderId
-                )
-            );
-            if ($result === false) {
-                throw new \RuntimeException('Invoice number UPDATE failed: ' . $wpdb->last_error);
+        try {
+            $wpdb->query('START TRANSACTION');
+            try {
+                // Re-check dưới khoá để chống race 2 request cùng gọi cho 1 đơn hoặc đơn vừa bị huỷ.
+                $lockedRow = $wpdb->get_row(
+                    $wpdb->prepare("SELECT status, invoice_number FROM {$table} WHERE id = %d FOR UPDATE", $orderId),
+                    ARRAY_A
+                );
+                if (!is_array($lockedRow)) {
+                    throw new \RuntimeException("Order #{$orderId} not found");
+                }
+                self::assertOrderInvoiceable($lockedRow);
+
+                $existing = trim((string) ($lockedRow['invoice_number'] ?? ''));
+                if ($existing !== '') {
+                    $wpdb->query('COMMIT');
+                    return $existing;
+                }
+
+                $number = $this->settings->allocateNumber();
+                $result = $wpdb->query(
+                    $wpdb->prepare(
+                        "UPDATE {$table} SET invoice_number = %s WHERE id = %d AND (invoice_number IS NULL OR invoice_number = '')",
+                        $number,
+                        $orderId
+                    )
+                );
+                if ($result === false || (string) $wpdb->last_error !== '' || (int) $result === 0) {
+                    throw new \RuntimeException('Invoice number UPDATE failed: ' . $wpdb->last_error);
+                }
+
+                $wpdb->query('COMMIT');
+                return $number;
+            } catch (\Throwable $e) {
+                $wpdb->query('ROLLBACK');
+                if (function_exists('wp_cache_delete')) {
+                    wp_cache_delete('vie_invoice_settings', 'options');
+                }
+                throw $e;
             }
-            return $number;
         } finally {
-            $wpdb->query('UNLOCK TABLES');
+            $wpdb->get_var($wpdb->prepare('SELECT RELEASE_LOCK(%s)', self::ALLOC_LOCK_NAME));
         }
     }
 
@@ -84,6 +137,7 @@ final class InvoiceService
         if ($order === null) {
             throw new \RuntimeException("Order #{$orderId} not found");
         }
+        self::assertOrderInvoiceable($order);
 
         $itemsResp = $this->items->all([
             'order_id' => $orderId,

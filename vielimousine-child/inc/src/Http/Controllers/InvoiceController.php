@@ -6,6 +6,8 @@ namespace Vie\Http\Controllers;
 use Vie\Container;
 use Vie\Repository\OrderItemRepository;
 use Vie\Repository\OrderRepository;
+use Vie\Service\Invoice\InvoiceLockException;
+use Vie\Service\Invoice\InvoiceNotAllowedException;
 use Vie\Service\Invoice\InvoiceService;
 use Vie\Service\Settings\InvoiceSettings;
 use Vie\Support\NumberToText;
@@ -31,8 +33,17 @@ final class InvoiceController
         }
 
         // Kiểm tra quyền sở hữu đơn TRƯỚC mọi xử lý (chống IDOR — vie_sales chỉ in được đơn của mình).
-        if ($denied = self::ensureOrderAccessible($orderId)) {
+        $order = null;
+        if ($denied = self::ensureOrderAccessible($orderId, $order)) {
             return $denied;
+        }
+
+        try {
+            InvoiceService::assertOrderInvoiceable($order);
+        } catch (InvoiceNotAllowedException $e) {
+            return ResponseEnvelope::error([
+                ['code' => 'invoice_not_allowed', 'field' => 'status', 'message' => $e->getMessage()],
+            ], 409);
         }
 
         $settings = Container::get(InvoiceSettings::class);
@@ -40,14 +51,6 @@ final class InvoiceController
             return ResponseEnvelope::error([
                 ['code' => 'not_configured', 'field' => null, 'message' => 'Chưa cấu hình thông tin công ty trong Settings → Hoá đơn'],
             ], 412);
-        }
-
-        $orderRepo = Container::get(OrderRepository::class);
-        $order = $orderRepo->find($orderId);
-        if ($order === null) {
-            return ResponseEnvelope::error([
-                ['code' => 'not_found', 'field' => null, 'message' => 'Không tìm thấy đơn hàng'],
-            ], 404);
         }
 
         $itemsResp = Container::get(OrderItemRepository::class)->all([
@@ -84,8 +87,29 @@ final class InvoiceController
         unset($it);
 
         // Assign + persist invoice_number on first call.
-        $invSvc        = Container::get(InvoiceService::class);
-        $invoiceNumber = $invSvc->getOrAssignNumber($orderId);
+        try {
+            $invSvc        = Container::get(InvoiceService::class);
+            $invoiceNumber = $invSvc->getOrAssignNumber($orderId);
+        } catch (InvoiceNotAllowedException $e) {
+            return ResponseEnvelope::error([
+                ['code' => 'invoice_not_allowed', 'field' => 'status', 'message' => $e->getMessage()],
+            ], 409);
+        } catch (InvoiceLockException $e) {
+            return ResponseEnvelope::error([
+                ['code' => 'invoice_lock_timeout', 'field' => null, 'message' => $e->getMessage()],
+            ], 503);
+        } catch (\Throwable $e) {
+            $cid = function_exists('wp_generate_uuid4') ? wp_generate_uuid4() : bin2hex(random_bytes(8));
+            error_log(sprintf('[vie][cid:%s] InvoiceController::data: %s', $cid, $e->getMessage()));
+            return ResponseEnvelope::error([
+                [
+                    'code'    => 'invoice_failed',
+                    'field'   => null,
+                    'message' => 'Không thể cấp số hoá đơn, vui lòng thử lại',
+                    'meta'    => ['correlation_id' => $cid],
+                ],
+            ], 500);
+        }
         $order['invoice_number'] = $invoiceNumber;
 
         $order = CostVisibility::stripOrder($order);
@@ -116,8 +140,17 @@ final class InvoiceController
         }
 
         // Kiểm tra quyền sở hữu đơn TRƯỚC khi render (chống IDOR — vie_sales chỉ in được đơn của mình).
-        if ($denied = self::ensureOrderAccessible($orderId)) {
+        $order = null;
+        if ($denied = self::ensureOrderAccessible($orderId, $order)) {
             return $denied;
+        }
+
+        try {
+            InvoiceService::assertOrderInvoiceable($order);
+        } catch (InvoiceNotAllowedException $e) {
+            return ResponseEnvelope::error([
+                ['code' => 'invoice_not_allowed', 'field' => 'status', 'message' => $e->getMessage()],
+            ], 409);
         }
 
         $settings = Container::get(InvoiceSettings::class);
@@ -130,16 +163,34 @@ final class InvoiceController
         try {
             $pdf = Container::get(InvoiceService::class)->renderPdf($orderId, $template);
         } catch (\InvalidArgumentException $e) {
+            $cid = function_exists('wp_generate_uuid4') ? wp_generate_uuid4() : bin2hex(random_bytes(8));
+            error_log(sprintf('[vie][cid:%s] InvoiceController::pdf: %s', $cid, $e->getMessage()));
             return ResponseEnvelope::error([
-                ['code' => 'validation_error', 'field' => 'template', 'message' => $e->getMessage()],
+                [
+                    'code'    => 'validation_error',
+                    'field'   => 'template',
+                    'message' => 'Mẫu hoá đơn không hợp lệ',
+                    'meta'    => ['correlation_id' => $cid],
+                ],
             ], 422);
-        } catch (\RuntimeException $e) {
+        } catch (InvoiceNotAllowedException $e) {
             return ResponseEnvelope::error([
-                ['code' => 'not_found', 'field' => null, 'message' => $e->getMessage()],
-            ], 404);
+                ['code' => 'invoice_not_allowed', 'field' => 'status', 'message' => $e->getMessage()],
+            ], 409);
+        } catch (InvoiceLockException $e) {
+            return ResponseEnvelope::error([
+                ['code' => 'invoice_lock_timeout', 'field' => null, 'message' => $e->getMessage()],
+            ], 503);
         } catch (\Throwable $e) {
+            $cid = function_exists('wp_generate_uuid4') ? wp_generate_uuid4() : bin2hex(random_bytes(8));
+            error_log(sprintf('[vie][cid:%s] InvoiceController::pdf: %s', $cid, $e->getMessage()));
             return ResponseEnvelope::error([
-                ['code' => 'render_failed', 'field' => null, 'message' => $e->getMessage()],
+                [
+                    'code'    => 'render_failed',
+                    'field'   => null,
+                    'message' => 'Không thể xuất file PDF hoá đơn, vui lòng thử lại',
+                    'meta'    => ['correlation_id' => $cid],
+                ],
             ], 500);
         }
 
@@ -175,7 +226,7 @@ final class InvoiceController
      * Chặn nếu đơn không tồn tại (404) hoặc user không có quyền xem đơn (403).
      * vie_view_all_orders xem mọi đơn; vie_view_own_orders chỉ xem đơn của mình.
      */
-    private static function ensureOrderAccessible(int $orderId): ?\WP_REST_Response
+    private static function ensureOrderAccessible(int $orderId, ?array &$orderOut = null): ?\WP_REST_Response
     {
         $orderRepo = Container::get(OrderRepository::class);
         $order = $orderRepo->find($orderId);
@@ -189,6 +240,7 @@ final class InvoiceController
                 ['code' => 'forbidden', 'field' => null, 'message' => 'Bạn không có quyền xem hoá đơn của đơn này'],
             ], 403);
         }
+        $orderOut = $order;
         return null;
     }
 

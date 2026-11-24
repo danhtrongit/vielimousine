@@ -23,7 +23,20 @@ final class BackupController
                 ['code' => 'validation_error', 'field' => 'tables', 'message' => 'Chọn ít nhất 1 bảng hợp lệ (vie_*)'],
             ], 422);
         }
-        $sql = BackupService::export($tables);
+        try {
+            $sql = BackupService::export($tables);
+        } catch (\Throwable $e) {
+            $cid = function_exists('wp_generate_uuid4') ? wp_generate_uuid4() : bin2hex(random_bytes(8));
+            error_log(sprintf('[vie][cid:%s] BackupController::export: %s', $cid, $e->getMessage()));
+            return ResponseEnvelope::error([
+                [
+                    'code'    => 'export_failed',
+                    'field'   => null,
+                    'message' => 'Không thể tạo bản sao lưu lúc này, vui lòng thử lại.',
+                    'meta'    => ['correlation_id' => $cid],
+                ],
+            ], 500);
+        }
         return ResponseEnvelope::success([
             'filename' => 'vie-backup-' . gmdate('Ymd-His') . '.sql',
             'sql'      => $sql,
@@ -48,9 +61,14 @@ final class BackupController
         }
 
         try {
-            // auto-snapshot các bảng vie_* hiện có được nhắc tới trong file
-            preg_match_all('/(?:DROP\s+TABLE\s+IF\s+EXISTS|CREATE\s+TABLE|INSERT\s+INTO)\s+`?([A-Za-z0-9_]+)`?/i', $sql, $m);
-            $refTables = array_values(array_filter(array_unique($m[1]), [BackupService::class, 'isAllowed']));
+            // Kiểm tra allowlist + dịch prefix nguồn (vd wpte_vie_* -> wp_vie_*) TRƯỚC khi ghi snapshot.
+            BackupService::assertAllowedSql($sql);
+            $refTables = BackupService::referencedTables($sql);
+            if ($refTables === []) {
+                return ResponseEnvelope::error([
+                    ['code' => 'validation_error', 'field' => 'sql', 'message' => 'Không tìm thấy bảng vie_* hợp lệ nào trong nội dung SQL'],
+                ], 422);
+            }
 
             $dir  = BackupService::backupDir(); // tạo thư mục + .htaccess deny-all + index.php
             $snap = $dir . '/auto-' . gmdate('Ymd-His') . '-' . bin2hex(random_bytes(8)) . '.sql';
@@ -65,9 +83,36 @@ final class BackupController
             $res['snapshot_file'] = str_replace(wp_upload_dir()['basedir'], '', $snap);
             return ResponseEnvelope::success($res);
         } catch (\RuntimeException $e) {
+            $msg = $e->getMessage();
+            if (
+                str_starts_with($msg, 'Bảng ngoài phạm vi cho phép:')
+                || str_starts_with($msg, 'Câu lệnh không thuộc danh sách cho phép:')
+            ) {
+                return ResponseEnvelope::error([
+                    ['code' => 'restore_rejected', 'field' => null, 'message' => $msg],
+                ], 422);
+            }
+            $cid = function_exists('wp_generate_uuid4') ? wp_generate_uuid4() : bin2hex(random_bytes(8));
+            error_log(sprintf('[vie][cid:%s] BackupController::restore: %s', $cid, $msg));
             return ResponseEnvelope::error([
-                ['code' => 'restore_rejected', 'field' => null, 'message' => $e->getMessage()],
-            ], 422);
+                [
+                    'code'    => 'restore_failed',
+                    'field'   => null,
+                    'message' => 'Không thể phục hồi bản sao lưu lúc này, vui lòng thử lại.',
+                    'meta'    => ['correlation_id' => $cid],
+                ],
+            ], 500);
+        } catch (\Throwable $e) {
+            $cid = function_exists('wp_generate_uuid4') ? wp_generate_uuid4() : bin2hex(random_bytes(8));
+            error_log(sprintf('[vie][cid:%s] BackupController::restore: %s', $cid, $e->getMessage()));
+            return ResponseEnvelope::error([
+                [
+                    'code'    => 'restore_failed',
+                    'field'   => null,
+                    'message' => 'Không thể phục hồi bản sao lưu lúc này, vui lòng thử lại.',
+                    'meta'    => ['correlation_id' => $cid],
+                ],
+            ], 500);
         }
     }
 }

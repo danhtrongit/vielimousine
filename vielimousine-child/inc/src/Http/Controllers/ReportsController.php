@@ -80,48 +80,106 @@ final class ReportsController
         $whereSql = implode(' AND ', $where);
         $sql = "
             SELECT
-                i.hotel_id AS hotel_id,
+                o.id             AS order_id,
+                o.discount       AS order_discount,
+                i.id             AS item_id,
+                i.hotel_id       AS hotel_id,
                 COALESCE(h.name, CONCAT('Hotel #', i.hotel_id)) AS hotel_name,
-                COUNT(DISTINCT o.id) AS orders_count,
-                COALESCE(SUM(i.line_total), 0)   AS revenue,
-                COALESCE(SUM(i.cost_total), 0)   AS cost,
-                COALESCE(SUM(i.profit_total), 0) AS profit
+                i.line_total     AS line_total,
+                i.line_discount  AS line_discount,
+                i.cost_total     AS cost_total,
+                i.profit_total   AS profit_total
             FROM {$orderTbl} o
             INNER JOIN {$itemTbl} i ON i.order_id = o.id
             LEFT JOIN {$hotelTbl} h ON h.id = i.hotel_id
             WHERE {$whereSql}
-            GROUP BY i.hotel_id, h.name
-            ORDER BY revenue DESC
+            ORDER BY o.id ASC, i.id ASC
         ";
 
-        $rows = $wpdb->get_results($wpdb->prepare($sql, ...$params), ARRAY_A);
+        $rows = $wpdb->get_results($wpdb->prepare($sql, ...$params), ARRAY_A) ?: [];
+
+        $orderDiscounts = [];
+        foreach ($rows as $r) {
+            $orderDiscounts[(int) $r['order_id']] = (int) $r['order_discount'];
+        }
+        $extraDiscountByItem = self::computeOrderExtraDiscounts(
+            array_keys($orderDiscounts),
+            $orderDiscounts
+        );
+
+        $grouped = [];
+        foreach ($rows as $r) {
+            $hotelId      = (int) $r['hotel_id'];
+            $orderId      = (int) $r['order_id'];
+            $itemId       = (int) $r['item_id'];
+            $lineTotal    = (int) $r['line_total'];
+            $lineDiscount = (int) $r['line_discount'];
+            $extraDisc    = $extraDiscountByItem[$itemId] ?? 0;
+
+            $itemGross  = $lineTotal + $lineDiscount;
+            $itemNet    = max(0, $lineTotal - $extraDisc);
+            $itemCost   = (int) $r['cost_total'];
+            $itemProfit = (int) $r['profit_total'] - $extraDisc;
+
+            if (!isset($grouped[$hotelId])) {
+                $grouped[$hotelId] = [
+                    'hotel_id'      => $hotelId,
+                    'hotel_name'    => (string) $r['hotel_name'],
+                    'order_ids'     => [],
+                    'revenue_gross' => 0,
+                    'revenue_net'   => 0,
+                    'cost'          => 0,
+                    'profit'        => 0,
+                ];
+            }
+            $grouped[$hotelId]['order_ids'][$orderId] = true;
+            $grouped[$hotelId]['revenue_gross'] += $itemGross;
+            $grouped[$hotelId]['revenue_net']   += $itemNet;
+            $grouped[$hotelId]['cost']          += $itemCost;
+            $grouped[$hotelId]['profit']        += $itemProfit;
+        }
+
+        $list = array_values($grouped);
+        usort($list, static function (array $a, array $b): int {
+            return ($b['revenue_net'] <=> $a['revenue_net']) ?: ($a['hotel_id'] <=> $b['hotel_id']);
+        });
 
         $canCost = CostVisibility::canView();
-        $data = array_map(static function (array $r) use ($canCost) {
+        $data = array_map(static function (array $g) use ($canCost): array {
             $row = [
-                'hotel_id'   => (int) $r['hotel_id'],
-                'hotel_name' => (string) $r['hotel_name'],
-                'orders'     => (int) $r['orders_count'],
-                'revenue'    => (int) $r['revenue'],
+                'hotel_id'      => $g['hotel_id'],
+                'hotel_name'    => $g['hotel_name'],
+                'orders'        => count($g['order_ids']),
+                'revenue'       => $g['revenue_net'],
+                'revenue_gross' => $g['revenue_gross'],
+                'revenue_net'   => $g['revenue_net'],
             ];
             // Giá vốn / lợi nhuận chỉ hiện cho người có quyền (admin).
             if ($canCost) {
-                $row['cost']   = (int) $r['cost'];
-                $row['profit'] = (int) $r['profit'];
+                $row['cost']   = $g['cost'];
+                $row['profit'] = $g['profit'];
             }
             return $row;
-        }, $rows ?? []);
+        }, $list);
 
         return ResponseEnvelope::success($data);
     }
 
     /**
-     * Detailed CSV-export rows: 1 row per active order_item in date range.
+     * Detailed CSV-export rows: 1 row per active order_item in date range (o.created_at).
      * Joins order + item + hotel + sales user; aggregates payments per order
-     * (deposit sum, total paid, last method/date). Frontend formats to CSV.
+     * (deposit sum, total paid, last method/date). Order-level totals are emitted only
+     * on the first item row of each order (null on subsequent rows) so CSV SUM() does
+     * not double-count multi-item orders. Requires vie_view_all_orders (exposes PII).
      */
     public static function ordersDetailedExport(\WP_REST_Request $request): \WP_REST_Response
     {
+        if (!current_user_can('vie_view_all_orders')) {
+            return ResponseEnvelope::error([
+                ['code' => 'forbidden', 'field' => null, 'message' => 'Bạn không có quyền xuất dữ liệu chi tiết đơn hàng'],
+            ], 403);
+        }
+
         $dateFrom = (string) $request->get_param('date_from');
         $dateTo   = (string) $request->get_param('date_to');
 
@@ -240,11 +298,18 @@ final class ReportsController
 
         $rows = $wpdb->get_results($wpdb->prepare($sql, ...$params), ARRAY_A) ?: [];
 
-        // Aggregate payments per order
+        // Aggregate payments & unallocated order-level discounts per order
         $payments = [];
+        $extraDiscountByItem = [];
         if ($rows !== []) {
-            $orderIds = array_values(array_unique(array_map(static fn($r) => (int) $r['order_id'], $rows)));
-            $place    = implode(',', array_fill(0, count($orderIds), '%d'));
+            $orderDiscounts = [];
+            foreach ($rows as $r) {
+                $orderDiscounts[(int) $r['order_id']] = (int) $r['order_discount'];
+            }
+            $orderIds = array_keys($orderDiscounts);
+            $extraDiscountByItem = self::computeOrderExtraDiscounts($orderIds, $orderDiscounts);
+
+            $place = implode(',', array_fill(0, count($orderIds), '%d'));
             $pSql = "
                 SELECT
                     order_id,
@@ -268,20 +333,33 @@ final class ReportsController
             }
         }
 
-        $data = array_map(static function (array $r) use ($payments): array {
-            $orderId  = (int) $r['order_id'];
+        $seenOrderCounts = [];
+        $data = array_map(static function (array $r) use ($payments, $extraDiscountByItem, &$seenOrderCounts): array {
+            $orderId   = (int) $r['order_id'];
+            $itemId    = (int) $r['item_id'];
+            $itemIndex = $seenOrderCounts[$orderId] ?? 0;
+            $seenOrderCounts[$orderId] = $itemIndex + 1;
+            $isFirst   = ($itemIndex === 0);
+
             $pay      = $payments[$orderId] ?? [
                 'deposit_sum' => 0, 'payment_sum' => 0, 'last_paid_at' => null, 'methods' => '',
             ];
-            $total    = (int) $r['order_total'];
-            $paid     = (int) $r['order_paid'];
-            $itemQty  = max(1, (int) $r['item_qty']);
-            $nights   = max(1, (int) $r['item_nights']);
-            $roomSub  = (int) $r['item_room_subtotal'];
-            $sellUnit = (int) round($roomSub / ($itemQty * $nights));
+            $total        = (int) $r['order_total'];
+            $paid         = (int) $r['order_paid'];
+            $itemQty      = max(1, (int) $r['item_qty']);
+            $nights       = max(1, (int) $r['item_nights']);
+            $roomSub      = (int) $r['item_room_subtotal'];
+            $sellUnit     = (int) round($roomSub / ($itemQty * $nights));
             $surchargeTotal = (int) $r['item_extra_adult']
                 + (int) $r['item_child_surcharge']
                 + (int) $r['item_ticket'];
+
+            $rawItemTotal    = (int) $r['item_total'];
+            $rawItemDiscount = (int) $r['item_discount'];
+            $extraDisc       = $extraDiscountByItem[$itemId] ?? 0;
+            $itemGross       = $rawItemTotal + $rawItemDiscount;
+            $itemNet         = max(0, $rawItemTotal - $extraDisc);
+            $itemProfit      = (int) $r['item_profit'] - $extraDisc;
 
             return [
                 'order_id'              => $orderId,
@@ -295,15 +373,17 @@ final class ReportsController
                 'invoice_number'        => $r['invoice_number'] ?? '',
                 'voucher_code'          => $r['voucher_code'] ?? '',
                 'coupon_code'           => $r['coupon_code'] ?? '',
-                'order_total'           => $total,
-                'order_paid'            => $paid,
-                'order_outstanding'     => max(0, $total - $paid),
-                'order_discount'        => (int) $r['order_discount'],
+                'item_index'            => $itemIndex,
+                'is_first_item_of_order'=> $isFirst,
+                'order_total'           => $isFirst ? $total : null,
+                'order_paid'            => $isFirst ? $paid : null,
+                'order_outstanding'     => $isFirst ? max(0, $total - $paid) : null,
+                'order_discount'        => $isFirst ? (int) $r['order_discount'] : null,
                 'customer_note'         => (string) ($r['customer_note'] ?? ''),
                 'internal_note'         => (string) ($r['internal_note'] ?? ''),
                 'sales_user_id'         => $r['sales_user_id'] ? (int) $r['sales_user_id'] : null,
                 'sales_name'            => (string) ($r['sales_name'] ?? ''),
-                'item_id'               => (int) $r['item_id'],
+                'item_id'               => $itemId,
                 'item_name'             => (string) $r['item_name'],
                 'item_unit'             => (string) ($r['item_unit'] ?? 'đêm'),
                 'booking_type'          => (string) $r['booking_type'],
@@ -313,9 +393,11 @@ final class ReportsController
                 'item_checkout'         => (string) $r['item_checkout'],
                 'sell_unit_price'       => $sellUnit,
                 'surcharge_total'       => $surchargeTotal,
-                'item_total'            => (int) $r['item_total'],
+                'item_gross'            => $itemGross,
+                'item_discount'         => $rawItemDiscount + $extraDisc,
+                'item_total'            => $itemNet,
                 'item_cost'             => (int) $r['item_cost'],
-                'item_profit'           => (int) $r['item_profit'],
+                'item_profit'           => $itemProfit,
                 'room_id'               => (int) $r['room_id'],
                 'hotel_id'              => (int) $r['hotel_id'],
                 'hotel_name'            => (string) ($r['hotel_name'] ?? ''),
@@ -325,8 +407,8 @@ final class ReportsController
                 'supplier_booking_code' => (string) ($r['supplier_booking_code'] ?? ''),
                 'pay_methods'           => (string) $pay['methods'],
                 'pay_last_at'           => $pay['last_paid_at'],
-                'pay_deposit_sum'       => (int) $pay['deposit_sum'],
-                'pay_payment_sum'       => (int) $pay['payment_sum'],
+                'pay_deposit_sum'       => $isFirst ? (int) $pay['deposit_sum'] : null,
+                'pay_payment_sum'       => $isFirst ? (int) $pay['payment_sum'] : null,
             ];
         }, $rows);
 
@@ -339,5 +421,77 @@ final class ReportsController
         }
 
         return ResponseEnvelope::success($data);
+    }
+
+    /**
+     * Phân bổ phần giảm giá cấp đơn (`o.discount`) chưa được tách vào `i.line_discount`
+     * cho từng active item của đơn theo tỷ lệ `line_total / SUM(line_total)` (item cuối
+     * gánh phần dư làm tròn để tổng giảm giá khớp tuyệt đối số nguyên VND).
+     *
+     * Nếu đơn đã được `OrderService` tách sẵn `SUM(i.line_discount) == o.discount` thì
+     * phần chưa phân bổ = 0, không bị trừ trùng 2 lần.
+     *
+     * @param array<int,int> $orderIds
+     * @param array<int,int> $orderDiscounts map order_id => o.discount
+     * @return array<int,int> map item_id => extra discount (VND)
+     */
+    private static function computeOrderExtraDiscounts(array $orderIds, array $orderDiscounts): array
+    {
+        if ($orderIds === []) {
+            return [];
+        }
+
+        global $wpdb;
+        $itemTbl = $wpdb->prefix . 'vie_order_item';
+        $place   = implode(',', array_fill(0, count($orderIds), '%d'));
+        $sql     = "
+            SELECT id, order_id, line_total, line_discount
+            FROM {$itemTbl}
+            WHERE order_id IN ({$place}) AND status = 'active'
+            ORDER BY order_id ASC, id ASC
+        ";
+        $allItems = $wpdb->get_results($wpdb->prepare($sql, ...$orderIds), ARRAY_A) ?: [];
+
+        $byOrder = [];
+        foreach ($allItems as $it) {
+            $byOrder[(int) $it['order_id']][] = $it;
+        }
+
+        $extraByItem = [];
+        foreach ($byOrder as $orderId => $items) {
+            $orderDiscount = max(0, (int) ($orderDiscounts[$orderId] ?? 0));
+            $sumLineTotal  = 0;
+            $sumLineDisc   = 0;
+            foreach ($items as $it) {
+                $sumLineTotal += max(0, (int) $it['line_total']);
+                $sumLineDisc  += max(0, (int) $it['line_discount']);
+            }
+            $unallocated = max(0, $orderDiscount - $sumLineDisc);
+            if ($unallocated <= 0 || $sumLineTotal <= 0) {
+                foreach ($items as $it) {
+                    $extraByItem[(int) $it['id']] = 0;
+                }
+                continue;
+            }
+
+            // Cap unallocated to sumLineTotal so net revenue never drops below 0.
+            $remaining = min($unallocated, $sumLineTotal);
+            $totalToSplit = $remaining;
+            $lastIdx   = count($items) - 1;
+
+            foreach ($items as $idx => $it) {
+                $itemId    = (int) $it['id'];
+                $itemTotal = max(0, (int) $it['line_total']);
+                if ($idx === $lastIdx) {
+                    $share = min($itemTotal, $remaining);
+                } else {
+                    $share = min($itemTotal, (int) floor($totalToSplit * $itemTotal / $sumLineTotal));
+                }
+                $remaining -= $share;
+                $extraByItem[$itemId] = $share;
+            }
+        }
+
+        return $extraByItem;
     }
 }

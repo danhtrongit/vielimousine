@@ -125,7 +125,7 @@ $issueDate = wp_date('d/m/Y', strtotime((string) ($order['created_at'] ?? 'now')
           </span>
         </td>
         <td class="center"><?= (int) ($it['quantity'] ?? 1) ?></td>
-        <td class="num"><?= $money((int) ($it['line_total'] ?? 0)) ?></td>
+        <td class="num"><?= $money((int) ($it['line_total'] ?? 0) + (int) ($it['line_discount'] ?? 0)) ?></td>
       </tr>
     <?php endforeach; ?>
   </tbody>

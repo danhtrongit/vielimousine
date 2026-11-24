@@ -114,39 +114,67 @@ final class InvoiceSettings
 
     /**
      * Atomically allocate the next invoice number, format it, persist incremented seq.
-     * Best-effort race protection via wp_cache_add mutex (single-host caches only).
+     *
+     * Must be called under InvoiceService's advisory lock + DB transaction; also
+     * acquires an InnoDB row lock (SELECT ... FOR UPDATE) on the option row when
+     * $wpdb->options is available and verifies update_option() succeeds.
      */
     public function allocateNumber(): string
     {
-        // Best-effort mutex; brief retry if locked.
-        for ($i = 0; $i < 5; $i++) {
-            if (wp_cache_add(self::LOCK_KEY, 1, '', 5)) {
-                break;
-            }
-            usleep(50_000);
+        global $wpdb;
+
+        if (get_option(self::OPTION_KEY, null) === null && function_exists('add_option')) {
+            add_option(self::OPTION_KEY, wp_json_encode($this->all()), '', false);
+        }
+        if (function_exists('wp_cache_delete')) {
+            wp_cache_delete(self::OPTION_KEY, 'options');
         }
 
-        try {
-            $cfg  = $this->all();
-            $year = (int) wp_date('Y');
-
-            if (!empty($cfg['reset_yearly']) && (int) ($cfg['last_seq_year'] ?? 0) !== $year) {
-                $cfg['next_seq']      = 1;
-                $cfg['last_seq_year'] = $year;
-            } elseif (empty($cfg['last_seq_year'])) {
-                $cfg['last_seq_year'] = $year;
+        $raw = null;
+        if (isset($wpdb) && is_object($wpdb) && !empty($wpdb->options) && method_exists($wpdb, 'get_var') && method_exists($wpdb, 'prepare')) {
+            $lockedVal = $wpdb->get_var(
+                $wpdb->prepare("SELECT option_value FROM {$wpdb->options} WHERE option_name = %s FOR UPDATE", self::OPTION_KEY)
+            );
+            if ((string) ($wpdb->last_error ?? '') !== '') {
+                throw new \RuntimeException('Không thể đọc bộ đếm hoá đơn: ' . $wpdb->last_error);
             }
-
-            $seq       = max(1, (int) $cfg['next_seq']);
-            $formatted = $this->formatNumber($cfg['invoice_format'], $cfg['invoice_prefix'], $year, $seq);
-
-            $cfg['next_seq'] = $seq + 1;
-            update_option(self::OPTION_KEY, wp_json_encode($cfg), false);
-
-            return $formatted;
-        } finally {
-            wp_cache_delete(self::LOCK_KEY);
+            if (is_string($lockedVal)) {
+                $raw = $lockedVal;
+            }
         }
+        if ($raw === null) {
+            $raw = get_option(self::OPTION_KEY, '');
+        }
+
+        $data = [];
+        if (is_string($raw) && $raw !== '') {
+            $decoded = json_decode($raw, true);
+            if (is_array($decoded)) {
+                $data = $decoded;
+            }
+        } elseif (is_array($raw)) {
+            $data = $raw;
+        }
+        $cfg  = $this->mergeDefaults($data);
+        $year = (int) wp_date('Y');
+
+        if (!empty($cfg['reset_yearly']) && (int) ($cfg['last_seq_year'] ?? 0) !== $year) {
+            $cfg['next_seq']      = 1;
+            $cfg['last_seq_year'] = $year;
+        } elseif (empty($cfg['last_seq_year'])) {
+            $cfg['last_seq_year'] = $year;
+        }
+
+        $seq       = max(1, (int) $cfg['next_seq']);
+        $formatted = $this->formatNumber($cfg['invoice_format'], $cfg['invoice_prefix'], $year, $seq);
+
+        $cfg['next_seq'] = $seq + 1;
+        $saved = update_option(self::OPTION_KEY, wp_json_encode($cfg), false);
+        if (!$saved || (isset($wpdb) && is_object($wpdb) && (string) ($wpdb->last_error ?? '') !== '')) {
+            throw new \RuntimeException('Không thể lưu số thứ tự hoá đơn: ' . ($wpdb->last_error ?? 'update_option failed'));
+        }
+
+        return $formatted;
     }
 
     public function formatNumber(string $format, string $prefix, int $year, int $seq): string

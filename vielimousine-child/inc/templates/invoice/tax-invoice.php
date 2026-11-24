@@ -17,18 +17,39 @@ defined('ABSPATH') || die;
 $cancelled = ($order['status'] ?? '') === 'cancelled';
 $issueDate = wp_date('d/m/Y', strtotime((string) ($order['created_at'] ?? 'now')) ?: time());
 
-$total      = (int) ($order['total'] ?? 0);
-$discount   = (int) ($order['discount'] ?? 0);
-$paid       = (int) ($order['paid_amount'] ?? 0);
-$vatRate    = (float) ($cfg['vat_rate'] ?? 0);
-// Trên total đã bao gồm VAT (tax field) → tách ngược.
-$taxInTotal = (int) ($order['tax'] ?? 0);
-if ($taxInTotal === 0 && $vatRate > 0) {
-    // Nếu order chưa có tax field, tính tax từ subtotal − discount × vat_rate.
-    $base       = max(0, (int) ($order['subtotal'] ?? 0) - $discount);
-    $taxInTotal = (int) round($base * $vatRate / 100);
+$total       = max(0, (int) ($order['total'] ?? 0));
+$rawSubtotal = max(0, (int) ($order['subtotal'] ?? 0));
+$rawDiscount = max(0, (int) ($order['discount'] ?? 0));
+$paid        = max(0, (int) ($order['paid_amount'] ?? 0));
+$vatRate     = max(0.0, (float) ($cfg['vat_rate'] ?? 0));
+
+/**
+ * Công thức tính dòng tổng hợp hoá đơn GTGT (số nguyên VND, giá niêm yết đã gồm GTGT):
+ *   1. Tạm tính ($subtotal) & Giảm giá ($discount):
+ *      - Nếu đơn có $order['subtotal'] >= $total: giữ $subtotal = $order['subtotal']
+ *        và $discount = $subtotal - $total (khớp chính xác giảm giá thực tế trên đơn).
+ *      - Ngược lại (fixture tối giản thiếu subtotal): $discount = $rawDiscount,
+ *        $subtotal = $total + $discount.
+ *      => Bất biến 1: $subtotal - $discount === $total (đúng tuyệt đối từng đồng).
+ *   2. Thuế GTGT ($taxInTotal) & Cộng tiền hàng trước thuế ($preTax):
+ *      - Tách ngược GTGT từ số thực thanh toán $total (đã trừ giảm giá, đã gồm GTGT):
+ *        $preTax = round($total * 100 / (100 + $vatRate)); $taxInTotal = $total - $preTax
+ *        (giống InvoicePreview.vue; không dùng $order['tax']).
+ *      => Bất biến 2: $preTax + $taxInTotal === $total (không lệch 1 VND do làm tròn).
+ */
+if ($rawSubtotal > 0 && $rawSubtotal >= $total) {
+    $subtotal = $rawSubtotal;
+    $discount = $subtotal - $total;
+} else {
+    $discount = $rawDiscount;
+    $subtotal = $total + $discount;
 }
-$preTax = max(0, $total - $taxInTotal);
+
+// Khớp chính xác admin-app InvoicePreview.vue: preTax = round(T*100/(100+r)), VAT = T - preTax (r làm tròn nguyên).
+$vatRateInt = (int) round($vatRate);
+$preTax     = (int) round(($total * 100) / (100 + $vatRateInt));
+$taxInTotal = $total - $preTax;
+
 ?>
 <!doctype html>
 <html lang="vi">
@@ -150,9 +171,13 @@ $preTax = max(0, $total - $taxInTotal);
     <?php foreach ($items as $idx => $it):
       $bookingType = (string) ($it['booking_type'] ?? '');
       $typeLabel   = $bookingType === 'combo' ? 'Combo phòng + vé xe' : 'Chỉ phòng';
-      $lineTotal   = (int) ($it['line_total'] ?? 0);
+      $lineTotal   = (int) ($it['line_total'] ?? 0) + (int) ($it['line_discount'] ?? 0);
       $qty         = (int) ($it['quantity'] ?? 1);
       $unitPrice   = $qty > 0 ? (int) round($lineTotal / $qty) : $lineTotal;
+      $unitLabel   = trim((string) ($it['unit_label'] ?? ''));
+      if ($unitLabel === '') {
+          $unitLabel = 'Đêm';
+      }
       ?>
       <tr>
         <td class="center"><?= $idx + 1 ?></td>
@@ -164,7 +189,7 @@ $preTax = max(0, $total - $taxInTotal);
             → <?= $esc(wp_date('d/m/Y', strtotime((string) $it['checkout']) ?: time())) ?>
           </span>
         </td>
-        <td class="center">Đêm</td>
+        <td class="center"><?= $esc($unitLabel) ?></td>
         <td class="center"><?= $qty ?></td>
         <td class="num"><?= $money($unitPrice) ?></td>
         <td class="center"><?= rtrim(rtrim(number_format($vatRate, 2, ',', ''), '0'), ',') ?>%</td>
@@ -175,10 +200,11 @@ $preTax = max(0, $total - $taxInTotal);
 </table>
 
 <table class="totals">
-  <tr><td class="lbl">Cộng tiền hàng:</td><td class="val"><?= $money($preTax) ?></td></tr>
+  <tr><td class="lbl">Tạm tính (đã gồm GTGT):</td><td class="val"><?= $money($subtotal) ?></td></tr>
   <?php if ($discount > 0): ?>
     <tr><td class="lbl">Giảm giá:</td><td class="val">−<?= $money($discount) ?></td></tr>
   <?php endif; ?>
+  <tr style="border-top: 1px dashed #cbd5e1;"><td class="lbl">Cộng tiền hàng (trước thuế):</td><td class="val"><?= $money($preTax) ?></td></tr>
   <tr><td class="lbl">Thuế GTGT (<?= rtrim(rtrim(number_format($vatRate, 2, ',', ''), '0'), ',') ?>%):</td><td class="val"><?= $money($taxInTotal) ?></td></tr>
   <tr class="grand"><td class="lbl">TỔNG CỘNG THANH TOÁN:</td><td class="val"><?= $money($total) ?></td></tr>
 </table>

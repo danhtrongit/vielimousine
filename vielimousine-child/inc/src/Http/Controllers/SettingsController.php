@@ -73,7 +73,7 @@ final class SettingsController
             $to = (string) get_option('admin_email');
         }
 
-        $ctx  = Container::get(Fixtures::class)->sampleOrder();
+        $ctx  = Container::get(Fixtures::class)->sampleForTemplate($type);
         $mail = Container::get(OrderEmailService::class);
         $ok   = $mail->sendByType($type, $ctx, $to);
 
@@ -224,8 +224,15 @@ final class SettingsController
         try {
             $stats = Container::get(HotelSyncService::class)->backfillAll();
         } catch (\Throwable $e) {
+            $cid = function_exists('wp_generate_uuid4') ? wp_generate_uuid4() : bin2hex(random_bytes(8));
+            error_log(sprintf('[vie][cid:%s] SettingsController::runHotelSync: %s', $cid, $e->getMessage()));
             return ResponseEnvelope::error([
-                ['code' => 'sync_failed', 'field' => null, 'message' => $e->getMessage()],
+                [
+                    'code'    => 'sync_failed',
+                    'field'   => null,
+                    'message' => 'Không thể đồng bộ khách sạn lúc này, vui lòng thử lại.',
+                    'meta'    => ['correlation_id' => $cid],
+                ],
             ], 500);
         }
 

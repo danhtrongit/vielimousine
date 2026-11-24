@@ -123,114 +123,404 @@ final class BackupService
         return $out;
     }
 
+    private const TABLE_VERB_RE = '/^(?:DROP\s+TABLE(?:\s+IF\s+EXISTS)?'
+        . '|TRUNCATE(?:\s+TABLE)?'
+        . '|CREATE\s+TABLE(?:\s+IF\s+NOT\s+EXISTS)?'
+        . '|ALTER\s+TABLE'
+        . '|RENAME\s+TABLE'
+        . '|INSERT(?:\s+IGNORE)?\s+INTO'
+        . '|REPLACE(?:\s+INTO)?'
+        . '|UPDATE(?:\s+LOW_PRIORITY)?(?:\s+IGNORE)?'
+        . '|DELETE(?:\s+FROM)?'
+        . ')\s+`?([A-Za-z0-9_]+)`?/i';
+
+    /**
+     * Dịch prefix nguồn sang prefix hiện tại, sau đó trích xuất danh sách bảng `vie_*`
+     * được tham chiếu trong bản sao lưu (phục vụ tạo auto-snapshot trước khi restore,
+     * kể cả khi file dump xuất từ site khác prefix như `wpte_vie_*` -> `wp_vie_*`).
+     *
+     * @return array<int,string>
+     */
+    public static function referencedTables(string $sql): array
+    {
+        global $wpdb;
+        $translated = self::translateViePrefix($sql, (string) $wpdb->prefix);
+        $found      = [];
+        foreach (self::splitStatements($translated) as $stmt) {
+            if (preg_match(self::TABLE_VERB_RE, $stmt, $mm)) {
+                $found[] = $mm[1];
+            }
+        }
+        return array_values(array_filter(array_unique($found), [self::class, 'isAllowed']));
+    }
+
+    /**
+     * Kiểm tra toàn bộ câu lệnh và tên bảng sau khi dịch prefix; ném RuntimeException nếu
+     * chạm bảng ngoài allowlist hoặc chứa câu lệnh không cho phép.
+     *
+     * @return array{sql:string,tables:array<int,string>}
+     */
+    public static function assertAllowedSql(string $sql): array
+    {
+        global $wpdb;
+        $wpPrefix = (string) $wpdb->prefix;
+        $sql      = self::translateViePrefix($sql, $wpPrefix);
+
+        // (a) Tên bảng đứng ngay sau verb ở đầu mỗi câu lệnh.
+        $statements = self::splitStatements($sql);
+        $m1 = [];
+        foreach ($statements as $stmt) {
+            if (preg_match(self::TABLE_VERB_RE, $stmt, $mm)) {
+                $m1[] = $mm[1];
+            }
+        }
+
+        // Bóc bỏ string literal ('...') và comment trước khi quét regex toàn cục để không
+        // bắt nhầm dữ liệu text trong INSERT và không bỏ sót bảng ngoài nháy đơn.
+        $stripped = self::stripStringLiteralsAndComments($sql);
+
+        // (b) Mọi tên đích của RENAME ... TO ...
+        preg_match_all('/RENAME\s+TABLE\s+`?[A-Za-z0-9_]+`?\s+TO\s+`?([A-Za-z0-9_]+)`?/i', $stripped, $m2);
+        // (c) Lớp bảo vệ tổng quát: mọi identifier backtick mang tiền tố WP hiện tại.
+        preg_match_all('/`(' . preg_quote($wpPrefix, '/') . '[A-Za-z0-9_]+)`/i', $stripped, $m3);
+
+        // (d) MySQL THỰC THI nội dung comment dạng /*!NNNNN ... */ dù bộ tách câu lệnh bỏ qua comment:
+        //     quét mọi định danh có tiền tố WP bên trong các comment này (chỉ có thể dương tính giả, không bỏ sót).
+        $m4 = [[], []];
+        if (preg_match_all('/\/\*!.*?\*\//s', $sql, $execComments)) {
+            preg_match_all('/`?(' . preg_quote($wpPrefix, '/') . '[A-Za-z0-9_]+)`?/i', implode(' ', $execComments[0]), $m4);
+        }
+
+        $tables = array_values(array_unique(array_merge($m1, $m2[1], $m3[1], $m4[1])));
+        $bad    = array_values(array_filter($tables, static fn($t) => !self::isAllowed($t)));
+        if ($bad !== []) {
+            throw new \RuntimeException('Bảng ngoài phạm vi cho phép: ' . implode(', ', $bad));
+        }
+
+        // Allowlist dạng câu lệnh (positive).
+        self::assertStatementsAllowed($sql);
+
+        return ['sql' => $sql, 'tables' => $tables];
+    }
+
     /**
      * Phục hồi từ SQL. Quét tên bảng trước: nếu có bảng ngoài allowlist -> ném RuntimeException,
-     * KHÔNG thực thi gì. Thực thi nguyên khối qua mysqli_multi_query (server tự parse).
-     * @return array{tables_restored:array<int,string>,statements:int,errors:array<int,string>}
+     * KHÔNG thực thi gì. Thực thi nguyên khối qua mysqli_multi_query (server tự parse), sau đó
+     * reset các option version/one-shot migration và chạy lại SchemaManager::install() để nâng
+     * cấp schema nếu file sao lưu từ phiên bản cũ.
+     *
+     * @return array{tables_restored:array<int,string>,statements:int,errors:array<int,string>,schema_upgraded:bool}
      */
     public static function restore(string $sql): array
     {
         global $wpdb;
 
-        $wpPrefix = $wpdb->prefix; // vd "wpte_"
+        $checked = self::assertAllowedSql($sql);
+        $sql     = $checked['sql'];
+        $tables  = $checked['tables'];
 
-        // Tự DỊCH prefix nguồn của bảng vie_ sang prefix của site hiện tại, để backup từ
-        // site khác prefix (vd combo "wpte_") restore được trên site này (vd "wp_") mà
-        // không phải sửa tay. CHỈ đổi định danh backtick dạng `<prefix>vie_...`; KHÔNG đụng
-        // bảng non-vie → allowlist vẫn an toàn (vd `wpte_users` không bị dịch → vẫn bị chặn).
-        $sql = self::translateViePrefix($sql, $wpPrefix);
-
-        // (a) Tên bảng đứng NGAY SAU verb chạm bảng — chỉ xét ở ĐẦU mỗi câu lệnh.
-        //     Quét toàn cục sẽ khớp nhầm 'UPDATE' trong 'ON UPDATE CURRENT_TIMESTAMP'
-        //     (định nghĩa cột) hoặc 'ON DUPLICATE KEY UPDATE', rồi bắt token kế tiếp
-        //     ("CURRENT_TIMESTAMP") làm "tên bảng" → từ chối nhầm cả backup hợp lệ.
-        $statements = self::splitStatements($sql);
-        $verbRe = '/^(?:DROP\s+TABLE(?:\s+IF\s+EXISTS)?'
-                . '|TRUNCATE(?:\s+TABLE)?'
-                . '|CREATE\s+TABLE(?:\s+IF\s+NOT\s+EXISTS)?'
-                . '|ALTER\s+TABLE'
-                . '|RENAME\s+TABLE'
-                . '|INSERT(?:\s+IGNORE)?\s+INTO'
-                . '|REPLACE(?:\s+INTO)?'
-                . '|UPDATE(?:\s+LOW_PRIORITY)?(?:\s+IGNORE)?'
-                . '|DELETE(?:\s+FROM)?'
-                . ')\s+`?([A-Za-z0-9_]+)`?/i';
-        $m1 = [];
-        foreach ($statements as $stmt) {
-            if (preg_match($verbRe, $stmt, $mm)) {
-                $m1[] = $mm[1];
-            }
-        }
-        // (b) Mọi tên đích của RENAME ... TO ...
-        preg_match_all('/RENAME\s+TABLE\s+`?[A-Za-z0-9_]+`?\s+TO\s+`?([A-Za-z0-9_]+)`?/i', $sql, $m2);
-        // (c) Lớp bảo vệ tổng quát (chống whack-a-mole): MỌI identifier backtick có tiền tố WP.
-        //     Dump thật luôn backtick tên bảng; giá trị trong INSERT là chuỗi nháy đơn nên không khớp.
-        preg_match_all('/`(' . preg_quote($wpPrefix, '/') . '[A-Za-z0-9_]+)`/i', $sql, $m3);
-
-        $tables = array_values(array_unique(array_merge($m1, $m2[1], $m3[1])));
-        $bad = array_values(array_filter($tables, static fn($t) => !self::isAllowed($t)));
-        if ($bad) {
-            throw new \RuntimeException('Bảng ngoài phạm vi cho phép: ' . implode(', ', $bad));
-        }
-
-        // Allowlist DẠNG câu lệnh (positive): chặn các câu không chạm bảng vie_ nhưng vẫn nguy
-        // hiểm (SELECT ... INTO OUTFILE, SET GLOBAL, GRANT, ...) mà bộ lọc tên bảng ở trên bỏ sót.
-        self::assertStatementsAllowed($sql);
-
-        $dbh = $wpdb->dbh; // mysqli
-        $full = "SET FOREIGN_KEY_CHECKS=0;\n" . $sql . "\nSET FOREIGN_KEY_CHECKS=1;\n";
+        $dbh    = $wpdb->dbh ?? null;
+        $full   = "SET FOREIGN_KEY_CHECKS=0;\n" . $sql . "\nSET FOREIGN_KEY_CHECKS=1;\n";
         $errors = [];
-        $stmts = 0;
+        $stmts  = 0;
 
-        if (!mysqli_multi_query($dbh, $full)) {
-            $errors[] = mysqli_error($dbh) ?: 'multi_query failed';
+        if ($dbh instanceof \mysqli) {
+            if (!mysqli_multi_query($dbh, $full)) {
+                $errors[] = mysqli_error($dbh) ?: 'multi_query failed';
+            } else {
+                do {
+                    $stmts++;
+                    if ($r = mysqli_store_result($dbh)) {
+                        mysqli_free_result($r);
+                    }
+                    if (!mysqli_more_results($dbh)) {
+                        break;
+                    }
+                } while (mysqli_next_result($dbh));
+                $e = mysqli_error($dbh);
+                if ($e !== '') {
+                    $errors[] = $e;
+                }
+                while (mysqli_more_results($dbh) && @mysqli_next_result($dbh)) {
+                    if ($r = mysqli_store_result($dbh)) {
+                        mysqli_free_result($r);
+                    }
+                }
+            }
+            @mysqli_query($dbh, 'SET FOREIGN_KEY_CHECKS=1');
         } else {
-            do {
+            // Fallback cho môi trường test/stub không có kết nối mysqli trực tiếp.
+            foreach (self::splitStatements($full) as $stmt) {
                 $stmts++;
-                if ($r = mysqli_store_result($dbh)) {
-                    mysqli_free_result($r);
+                $res = $wpdb->query($stmt);
+                if ($res === false || (string) ($wpdb->last_error ?? '') !== '') {
+                    $errors[] = (string) (($wpdb->last_error ?? '') ?: 'query failed');
+                    $wpdb->last_error = '';
                 }
-                if (!mysqli_more_results($dbh)) {
-                    break;
-                }
-            } while (mysqli_next_result($dbh));
-            $e = mysqli_error($dbh); // câu lệnh lỗi (nếu có) làm next_result trả false
-            if ($e !== '') {
-                $errors[] = $e;
             }
         }
-        $wpdb->flush();
 
-        return ['tables_restored' => $tables, 'statements' => $stmts, 'errors' => $errors];
+        if (method_exists($wpdb, 'flush')) {
+            $wpdb->flush();
+        }
+
+        // Reset schema version + các cờ one-shot migration (ngay cả khi có lỗi một phần)
+        // để SchemaManager::install() bù lại cột/bảng mới nếu bản dump thuộc schema cũ.
+        foreach (\Vie\Schema\SchemaManager::MIGRATION_OPTIONS as $opt) {
+            if (function_exists('delete_option')) {
+                delete_option($opt);
+            }
+        }
+        \Vie\Schema\SchemaManager::reset();
+        \Vie\Schema\SchemaManager::install();
+
+        return [
+            'tables_restored' => $tables,
+            'statements'      => $stmts,
+            'errors'          => $errors,
+            'schema_upgraded' => true,
+        ];
     }
 
     /**
      * Dịch prefix nguồn của các bảng vie_ trong dump sang prefix của site hiện tại.
-     * Phát hiện prefix nguồn từ tên bảng (sau DROP/CREATE/INSERT) có dạng `<prefix>vie_<name>`,
-     * rồi thay `<src>vie_` -> `<local>vie_` trong định danh backtick.
+     * Phát hiện prefix nguồn từ tên bảng (sau DROP/CREATE/INSERT/TRUNCATE) có dạng `<prefix>vie_<name>`,
+     * rồi thay `<src>vie_` -> `<local>vie_` ngoài chuỗi nháy đơn và comment (hỗ trợ cả định danh
+     * có hoặc không có backtick).
      *
      * An toàn allowlist: chỉ dịch định danh chứa "vie_" → bảng non-vie (vd `wpte_users`)
      * KHÔNG bị dịch, vẫn giữ prefix lạ và bị isAllowed() từ chối như cũ.
      */
-    private static function translateViePrefix(string $sql, string $localPrefix): string
+    public static function translateViePrefix(string $sql, ?string $localPrefix = null): string
     {
+        global $wpdb;
+        $localPrefix    = $localPrefix ?? (string) ($wpdb->prefix ?? '');
         $localViePrefix = $localPrefix . 'vie_';
+        $stripped       = self::stripStringLiteralsAndComments($sql);
+
         preg_match_all(
             '/(?:DROP\s+TABLE(?:\s+IF\s+EXISTS)?'
           . '|CREATE\s+TABLE(?:\s+IF\s+NOT\s+EXISTS)?'
           . '|INSERT(?:\s+IGNORE)?\s+INTO'
-          . '|TRUNCATE(?:\s+TABLE)?)\s+`([A-Za-z0-9_]+?vie_)[A-Za-z0-9_]+`/i',
-            $sql,
+          . '|TRUNCATE(?:\s+TABLE)?'
+          . '|ALTER\s+TABLE)\s+`?([A-Za-z0-9_]*?vie_)[A-Za-z0-9_]+`?/i',
+            $stripped,
             $m
         );
         $sources = array_values(array_unique($m[1] ?? []));
-        foreach ($sources as $srcViePrefix) {           // vd "wpte_vie_"
-            if ($srcViePrefix === $localViePrefix) {
+        $sources = array_values(array_filter($sources, static fn($s) => $s !== $localViePrefix));
+        if ($sources === []) {
+            return $sql;
+        }
+
+        return self::transformNonStringSegments($sql, static function (string $seg, bool $isBacktick) use ($sources, $localViePrefix): string {
+            if ($isBacktick) {
+                // $seg là dạng `identifier`
+                $inner = substr($seg, 1, -1);
+                foreach ($sources as $srcViePrefix) {
+                    if (stripos($inner, $srcViePrefix) === 0) {
+                        return '`' . $localViePrefix . substr($inner, strlen($srcViePrefix)) . '`';
+                    }
+                }
+                return $seg;
+            }
+            foreach ($sources as $srcViePrefix) {
+                $seg = (string) preg_replace(
+                    '/\b' . preg_quote($srcViePrefix, '/') . '([A-Za-z0-9_]+)\b/i',
+                    $localViePrefix . '$1',
+                    $seg
+                );
+            }
+            return $seg;
+        });
+    }
+
+    /**
+     * Thay thế mọi chuỗi '...' bằng '' và loại bỏ comment SQL để quét tên bảng an toàn.
+     */
+    private static function stripStringLiteralsAndComments(string $sql): string
+    {
+        $out    = '';
+        $len    = strlen($sql);
+        $inStr  = false;
+        $inTick = false;
+        $i      = 0;
+
+        while ($i < $len) {
+            $ch = $sql[$i];
+            if ($inStr) {
+                if ($ch === '\\' && $i + 1 < $len) {
+                    $i += 2;
+                    continue;
+                }
+                if ($ch === "'") {
+                    if ($i + 1 < $len && $sql[$i + 1] === "'") {
+                        $i += 2;
+                        continue;
+                    }
+                    $inStr = false;
+                    $out  .= "''";
+                }
+                $i++;
                 continue;
             }
-            $sql = str_replace('`' . $srcViePrefix, '`' . $localViePrefix, $sql);
+            if ($inTick) {
+                $out .= $ch;
+                if ($ch === '`') {
+                    $inTick = false;
+                }
+                $i++;
+                continue;
+            }
+            if ($ch === '-' && $i + 1 < $len && $sql[$i + 1] === '-'
+                && ($i + 2 >= $len || ctype_space($sql[$i + 2]))) {
+                while ($i < $len && $sql[$i] !== "\n") {
+                    $i++;
+                }
+                continue;
+            }
+            if ($ch === '#') {
+                while ($i < $len && $sql[$i] !== "\n") {
+                    $i++;
+                }
+                continue;
+            }
+            if ($ch === '/' && $i + 1 < $len && $sql[$i + 1] === '*') {
+                $i += 2;
+                while ($i + 1 < $len && !($sql[$i] === '*' && $sql[$i + 1] === '/')) {
+                    $i++;
+                }
+                $i += 2;
+                $out .= ' ';
+                continue;
+            }
+            if ($ch === "'") {
+                $inStr = true;
+                $i++;
+                continue;
+            }
+            if ($ch === '`') {
+                $inTick = true;
+                $out   .= $ch;
+                $i++;
+                continue;
+            }
+            $out .= $ch;
+            $i++;
         }
-        return $sql;
+        return $out;
+    }
+
+    /**
+     * Áp dụng hàm biến đổi lên các phân đoạn SQL nằm ngoài chuỗi nháy đơn và comment,
+     * giữ nguyên tuyệt đối nội dung chuỗi '...' và comment.
+     *
+     * @param callable(string,bool):string $fn ($segment, $isBacktickIdentifier)
+     */
+    private static function transformNonStringSegments(string $sql, callable $fn): string
+    {
+        $out      = '';
+        $plainBuf = '';
+        $len      = strlen($sql);
+        $i        = 0;
+
+        $flushPlain = static function () use (&$out, &$plainBuf, $fn): void {
+            if ($plainBuf !== '') {
+                $out     .= $fn($plainBuf, false);
+                $plainBuf = '';
+            }
+        };
+
+        while ($i < $len) {
+            $ch = $sql[$i];
+
+            // String literal '...'
+            if ($ch === "'") {
+                $flushPlain();
+                $lit = "'";
+                $i++;
+                while ($i < $len) {
+                    $c = $sql[$i];
+                    $lit .= $c;
+                    if ($c === '\\' && $i + 1 < $len) {
+                        $lit .= $sql[$i + 1];
+                        $i += 2;
+                        continue;
+                    }
+                    if ($c === "'") {
+                        if ($i + 1 < $len && $sql[$i + 1] === "'") {
+                            $lit .= "'";
+                            $i += 2;
+                            continue;
+                        }
+                        $i++;
+                        break;
+                    }
+                    $i++;
+                }
+                $out .= $lit;
+                continue;
+            }
+
+            // Backtick identifier `...`
+            if ($ch === '`') {
+                $flushPlain();
+                $tick = '`';
+                $i++;
+                while ($i < $len) {
+                    $c = $sql[$i];
+                    $tick .= $c;
+                    $i++;
+                    if ($c === '`') {
+                        break;
+                    }
+                }
+                $out .= $fn($tick, true);
+                continue;
+            }
+
+            // Line comment -- ...
+            if ($ch === '-' && $i + 1 < $len && $sql[$i + 1] === '-'
+                && ($i + 2 >= $len || ctype_space($sql[$i + 2]))) {
+                $flushPlain();
+                $start = $i;
+                while ($i < $len && $sql[$i] !== "\n") {
+                    $i++;
+                }
+                $out .= substr($sql, $start, $i - $start);
+                continue;
+            }
+
+            // Line comment # ...
+            if ($ch === '#') {
+                $flushPlain();
+                $start = $i;
+                while ($i < $len && $sql[$i] !== "\n") {
+                    $i++;
+                }
+                $out .= substr($sql, $start, $i - $start);
+                continue;
+            }
+
+            // Block comment /* ... */
+            if ($ch === '/' && $i + 1 < $len && $sql[$i + 1] === '*') {
+                $flushPlain();
+                $start = $i;
+                $i += 2;
+                while ($i + 1 < $len && !($sql[$i] === '*' && $sql[$i + 1] === '/')) {
+                    $i++;
+                }
+                $i = min($len, $i + 2);
+                $out .= substr($sql, $start, $i - $start);
+                continue;
+            }
+
+            $plainBuf .= $ch;
+            $i++;
+        }
+
+        $flushPlain();
+        return $out;
     }
 
     /**
