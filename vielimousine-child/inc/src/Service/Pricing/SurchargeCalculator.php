@@ -11,6 +11,9 @@ final class SurchargeCalculator
 {
     private array $rules = [];
     private array $priceOverrides = [];
+    private bool  $requiresQuote = false;
+    /** @var string[] */
+    private array $messages = [];
 
     public function __construct(
         private readonly int $roomId,
@@ -21,6 +24,18 @@ final class SurchargeCalculator
     ) {
         $this->loadRules($surchargeRepo);
         $this->loadOverrides($surchargePriceRepo);
+        $this->evaluateUnmatched();
+    }
+
+    public function requiresQuote(): bool
+    {
+        return $this->requiresQuote;
+    }
+
+    /** @return string[] */
+    public function messages(): array
+    {
+        return $this->messages;
     }
 
     public function nightlyBreakdown(): array
@@ -139,6 +154,22 @@ final class SurchargeCalculator
         $rows    = $repo->findOverridesByDateRange($ruleIds, $this->nights);
         foreach ($rows as $row) {
             $this->priceOverrides[$row['surcharge_id'] . '|' . $row['date']] = (int) $row['amount'];
+        }
+    }
+
+    private function evaluateUnmatched(): void
+    {
+        if ($this->rules === []) {
+            return;
+        }
+        foreach ($this->assessments as $c) {
+            if ($c->isFree || $c->treatedAsAdult) {
+                continue;
+            }
+            if ($this->findRule($c) === null) {
+                $this->requiresQuote = true;
+                $this->messages[]    = "Chưa có mức phụ thu cho bé {$c->age} tuổi — Liên hệ báo giá";
+            }
         }
     }
 }

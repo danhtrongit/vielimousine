@@ -13,29 +13,29 @@ final class SurchargeValidation
             'label'      => 'required|string|max:100',
             'age_from'        => 'required|int|min:0',
             'age_to'          => 'required|int|min:0',
-            'child_index_min' => 'nullable|int|min:1|max:20',
+            'child_index_min' => 'int|min:1|max:20',
             'child_index_max' => 'nullable|int|min:1|max:20',
             'amount'          => 'required|float|min:0',
-            'is_free'         => 'nullable|bool',
-            'sort_order'      => 'nullable|int|min:0',
-            'is_active'       => 'nullable|bool',
+            'is_free'         => 'bool',
+            'sort_order'      => 'int|min:0',
+            'is_active'       => 'bool',
         ];
     }
 
     public static function updateRules(int $id): array
     {
         return [
-            'room_id'         => 'nullable|int|exists:vie_room,id',
-            'guest_type'      => 'nullable|string|in:adult,child',
-            'label'           => 'nullable|string|max:100',
-            'age_from'        => 'nullable|int|min:0',
-            'age_to'          => 'nullable|int|min:0',
-            'child_index_min' => 'nullable|int|min:1|max:20',
+            'room_id'         => 'int|exists:vie_room,id',
+            'guest_type'      => 'string|in:adult,child',
+            'label'           => 'string|min:1|max:100',
+            'age_from'        => 'int|min:0',
+            'age_to'          => 'int|min:0',
+            'child_index_min' => 'int|min:1|max:20',
             'child_index_max' => 'nullable|int|min:1|max:20',
-            'amount'          => 'nullable|float|min:0',
-            'is_free'         => 'nullable|bool',
-            'sort_order'      => 'nullable|int|min:0',
-            'is_active'       => 'nullable|bool',
+            'amount'          => 'float|min:0',
+            'is_free'         => 'bool',
+            'sort_order'      => 'int|min:0',
+            'is_active'       => 'bool',
         ];
     }
 }

@@ -29,8 +29,10 @@ final class PriceCalculator
      * @param bool $checkStock Khi true (báo giá hiển thị), thiếu quỹ phòng (stock) →
      *   coi như chưa bán online (requires_quote). Khi tạo đơn để false: tồn kho được
      *   khóa FOR UPDATE riêng trong OrderService (StockUnavailableException).
+     * @param bool $enforceActive Khi true (luồng public quote/order), phòng hoặc khách sạn
+     *   tạm ngưng bán (`is_active = 0`) → trả về requires_quote ("Phòng tạm ngưng bán").
      */
-    public function quote(QuoteRequest $req, bool $checkStock = false): PriceBreakdown
+    public function quote(QuoteRequest $req, bool $checkStock = false, bool $enforceActive = false): PriceBreakdown
     {
         $room  = $this->roomRepo->findOrFail($req->roomId);
         $hotel = $this->hotelRepo->findOrFail((int) $room['hotel_id']);
@@ -46,6 +48,10 @@ final class PriceCalculator
             (int) $room['free_children_count'] * $allocation->numRooms(),
             $freeAgeCap,
         );
+        $assessments  = self::splitPayableChildrenAcrossRooms(
+            $childPolicy->assessments(),
+            $allocation->numRooms(),
+        );
 
         $isCombo = $req->bookingType === 'combo';
         $ticket  = new TicketCalculator(
@@ -56,6 +62,22 @@ final class PriceCalculator
             $req->routeId,
             $this->ticketPriceRepo,
         );
+
+        $roomActive  = (bool) ($room['is_active'] ?? true);
+        $hotelActive = (bool) ($hotel['is_active'] ?? true);
+        if ($enforceActive && (!$roomActive || !$hotelActive)) {
+            return $this->emptyBreakdown(
+                $allocation->numRooms(),
+                $nightsCount,
+                $guest,
+                $allocation,
+                $ticket,
+                $isCombo,
+                $assessments,
+                ['Phòng tạm ngưng bán'],
+                null,
+            );
+        }
 
         // Vé xe của trẻ em (combo): phần ghế tính phí ngoài số người lớn.
         // Được gom vào "phụ thu trẻ em" khi hiển thị (tổng tiền không đổi).
@@ -77,7 +99,22 @@ final class PriceCalculator
                 $allocation,
                 $ticket,
                 $isCombo,
-                $childPolicy->assessments(),
+                $assessments,
+                $messages,
+                null,
+            );
+        }
+
+        if ($isCombo && $ticket->ticketPrice() <= 0) {
+            $messages[] = 'Chưa có giá vé xe cho gói combo — Liên hệ báo giá';
+            return $this->emptyBreakdown(
+                $allocation->numRooms(),
+                $nightsCount,
+                $guest,
+                $allocation,
+                $ticket,
+                $isCombo,
+                $assessments,
                 $messages,
                 null,
             );
@@ -93,7 +130,7 @@ final class PriceCalculator
         $surcharge = new SurchargeCalculator(
             $req->roomId,
             $nights,
-            $childPolicy->assessments(),
+            $assessments,
             $this->surchargeRepo,
             $this->surchargePriceRepo,
         );
@@ -142,9 +179,24 @@ final class PriceCalculator
                 $allocation,
                 $ticket,
                 $isCombo,
-                $childPolicy->assessments(),
+                $assessments,
                 $messages,
                 $unavailableDate,
+            );
+        }
+
+        if ($surcharge->requiresQuote()) {
+            $messages = array_merge($messages, $surcharge->messages());
+            return $this->emptyBreakdown(
+                $allocation->numRooms(),
+                $nightsCount,
+                $guest,
+                $allocation,
+                $ticket,
+                $isCombo,
+                $assessments,
+                $messages,
+                null,
             );
         }
 
@@ -166,7 +218,7 @@ final class PriceCalculator
             billableSeats:       $isCombo ? $ticket->billableSeats() : 0,
             freeChildSeats:      $isCombo ? $ticket->freeSeats() : 0,
             nightly:             $nightly,
-            childAssessments:    $childPolicy->assessments(),
+            childAssessments:    $assessments,
             roomSubtotal:        $roomSubtotal,
             extraAdultSubtotal:  $extraAdultSubtotal,
             childSurchargeTotal: $childSurchargeTotal,
@@ -181,6 +233,40 @@ final class PriceCalculator
             messages:            $messages,
             unavailableDate:     null,
         );
+    }
+
+    /**
+     * Phân bổ các bé tính phụ thu theo round-robin qua `numRooms` để `child_index`
+     * đếm lại từ 1 trong phạm vi từng phòng (khớp cấu hình `child_index_min/max` theo phòng).
+     *
+     * @param \Vie\DTO\ChildAssessment[] $assessments
+     * @return \Vie\DTO\ChildAssessment[]
+     */
+    private static function splitPayableChildrenAcrossRooms(array $assessments, int $numRooms): array
+    {
+        $rooms = max(1, $numRooms);
+        if ($rooms <= 1) {
+            return $assessments;
+        }
+
+        $result       = [];
+        $payableOrder = 0;
+        foreach ($assessments as $item) {
+            if ($item->isFree || $item->treatedAsAdult) {
+                $result[] = $item;
+                continue;
+            }
+            $perRoomIndex = intdiv($payableOrder, $rooms) + 1;
+            $payableOrder++;
+            $result[] = new \Vie\DTO\ChildAssessment(
+                age:            $item->age,
+                isFree:         $item->isFree,
+                treatedAsAdult: $item->treatedAsAdult,
+                childIndex:     $perRoomIndex,
+            );
+        }
+
+        return $result;
     }
 
     private function loadRoomPrices(int $roomId, array $nights): array

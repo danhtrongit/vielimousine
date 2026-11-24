@@ -30,8 +30,15 @@ final class PricingCellsController
             $result = $svc->save($changes);
             return ResponseEnvelope::success($result);
         } catch (\Throwable $e) {
+            $cid = function_exists('wp_generate_uuid4') ? wp_generate_uuid4() : bin2hex(random_bytes(8));
+            error_log(sprintf('[vie][cid:%s] PricingCellsController::save: %s', $cid, $e->getMessage()));
             return ResponseEnvelope::error([
-                ['code' => 'save_failed', 'field' => null, 'message' => $e->getMessage()],
+                [
+                    'code'    => 'save_failed',
+                    'field'   => null,
+                    'message' => 'Không thể lưu bảng giá, vui lòng thử lại.',
+                    'meta'    => ['correlation_id' => $cid],
+                ],
             ], 500);
         }
     }

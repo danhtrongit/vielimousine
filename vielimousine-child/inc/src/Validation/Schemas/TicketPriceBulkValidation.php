@@ -16,8 +16,8 @@ final class TicketPriceBulkValidation
             'scope.date_to'         => 'required|date',
             'scope.weekdays'        => 'nullable|array',
             'values'                => 'required|array',
-            'values.ticket_price'   => 'nullable|int|min:0',
-            'values.is_active'      => 'nullable|bool',
+            'values.ticket_price'   => 'int|min:0',
+            'values.is_active'      => 'bool',
         ];
     }
 
@@ -41,7 +41,21 @@ final class TicketPriceBulkValidation
             }
         }
 
-        if (!array_key_exists('ticket_price', $values) && !array_key_exists('is_active', $values)) {
+        $valueKeys  = ['ticket_price', 'is_active'];
+        $hasValue   = false;
+        $hasNullKey = false;
+        foreach ($valueKeys as $k) {
+            if (!array_key_exists($k, $values)) {
+                continue;
+            }
+            if ($values[$k] === null || $values[$k] === '') {
+                $hasNullKey = true;
+                $errors[] = ['code' => 'validation_error', 'field' => "values.{$k}", 'message' => "values.{$k} không được để trống"];
+                continue;
+            }
+            $hasValue = true;
+        }
+        if (!$hasValue && !$hasNullKey) {
             $errors[] = ['code' => 'validation_error', 'field' => 'values', 'message' => 'Phải có ticket_price hoặc is_active'];
         }
 

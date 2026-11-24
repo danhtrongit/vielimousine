@@ -91,31 +91,46 @@ final class PricingCellsService
     {
         if ($rows === []) return 0;
         $table = $wpdb->prefix . 'vie_room_price';
-        $placeholders = [];
-        $params = [];
+
+        // Cột nào không có trong `fields` thì giữ nguyên giá trị cũ khi UPDATE
+        // (chỉ dùng mặc định cho hàng mới). Gom nhóm theo tập cột được gửi.
+        $columns = ['price', 'extra_adult_price', 'stock', 'is_active', 'source'];
+        $groups  = [];
         foreach ($rows as $r) {
-            $placeholders[] = '(%d, %s, %d, %d, %d, %d, %s, %s, %s)';
-            array_push(
-                $params,
-                $r['room_id'], $r['date'],
-                $r['price'], $r['extra_adult_price'], $r['stock'], $r['is_active'], $r['source'],
-                $now, $now
-            );
+            $f   = is_array($r['fields'] ?? null) ? $r['fields'] : [];
+            $sig = [];
+            foreach ($columns as $col) {
+                if (array_key_exists($col, $f)) $sig[] = $col;
+            }
+            $groups[implode(',', $sig)][] = $r;
         }
-        $sql = "INSERT INTO {$table}
-                (room_id, date, price, extra_adult_price, stock, is_active, source, created_at, updated_at)
-                VALUES " . implode(',', $placeholders) . "
-                ON DUPLICATE KEY UPDATE
-                    price = VALUES(price),
-                    extra_adult_price = VALUES(extra_adult_price),
-                    stock = VALUES(stock),
-                    is_active = VALUES(is_active),
-                    source = VALUES(source),
-                    updated_at = VALUES(updated_at)";
-        $prepared = $wpdb->prepare($sql, ...$params);
-        $result   = $wpdb->query($prepared);
-        if ($result === false) {
-            throw new \RuntimeException('SQL upsert failed: ' . $wpdb->last_error);
+
+        foreach ($groups as $sig => $groupRows) {
+            $present      = $sig === '' ? [] : explode(',', $sig);
+            $placeholders = [];
+            $params       = [];
+            foreach ($groupRows as $r) {
+                $placeholders[] = '(%d, %s, %d, %d, %d, %d, %s, %s, %s)';
+                array_push(
+                    $params,
+                    $r['room_id'], $r['date'],
+                    $r['price'], $r['extra_adult_price'], $r['stock'], $r['is_active'], $r['source'],
+                    $now, $now
+                );
+            }
+            $updates = [];
+            foreach ($present as $col) {
+                $updates[] = "{$col} = VALUES({$col})";
+            }
+            $updates[] = 'updated_at = VALUES(updated_at)';
+            $sql = "INSERT INTO {$table}
+                    (room_id, date, price, extra_adult_price, stock, is_active, source, created_at, updated_at)
+                    VALUES " . implode(',', $placeholders) . "
+                    ON DUPLICATE KEY UPDATE " . implode(', ', $updates);
+            $result = $wpdb->query($wpdb->prepare($sql, ...$params));
+            if ($result === false) {
+                throw new \RuntimeException('SQL upsert failed: ' . $wpdb->last_error);
+            }
         }
         return count($rows);
     }

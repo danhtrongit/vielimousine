@@ -80,7 +80,31 @@ final class SurchargeController
             return ResponseEnvelope::notFound('Surcharge');
         }
 
-        $repo->delete($id);
+        global $wpdb;
+        $wpdb->query('START TRANSACTION');
+        try {
+            $deletedPrices = $wpdb->query($wpdb->prepare(
+                "DELETE FROM {$wpdb->prefix}vie_surcharge_price WHERE surcharge_id = %d",
+                $id
+            ));
+            if ($deletedPrices === false) {
+                throw new \RuntimeException('Surcharge price DELETE failed: ' . $wpdb->last_error);
+            }
+            $repo->delete($id);
+            $wpdb->query('COMMIT');
+        } catch (\Throwable $e) {
+            $wpdb->query('ROLLBACK');
+            $cid = function_exists('wp_generate_uuid4') ? wp_generate_uuid4() : bin2hex(random_bytes(8));
+            error_log(sprintf('[vie][cid:%s] SurchargeController::destroy: %s', $cid, $e->getMessage()));
+            return ResponseEnvelope::error([
+                [
+                    'code'    => 'delete_failed',
+                    'field'   => null,
+                    'message' => 'Không thể xóa phụ thu lúc này, vui lòng thử lại.',
+                    'meta'    => ['correlation_id' => $cid],
+                ],
+            ], 500);
+        }
 
         return new \WP_REST_Response(null, 204);
     }

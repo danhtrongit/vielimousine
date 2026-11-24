@@ -15,11 +15,11 @@ final class RoomPriceBulkValidation
             'scope.date_to'             => 'required|date',
             'scope.weekdays'            => 'nullable|array',
             'values'                    => 'required|array',
-            'values.price'              => 'nullable|int|min:0',
-            'values.extra_adult_price'  => 'nullable|int|min:0',
-            'values.stock'              => 'nullable|int|min:0',
-            'values.is_active'          => 'nullable|bool',
-            'values.source'             => 'nullable|string|in:manual,weekday_rule,holiday_override,import',
+            'values.price'              => 'int|min:0',
+            'values.extra_adult_price'  => 'int|min:0',
+            'values.stock'              => 'int|min:0',
+            'values.is_active'          => 'bool',
+            'values.source'             => 'string|in:manual,weekday_rule,holiday_override,import',
         ];
     }
 
@@ -68,15 +68,25 @@ final class RoomPriceBulkValidation
             }
         }
 
-        $valueKeys = ['price', 'extra_adult_price', 'stock', 'is_active', 'source'];
-        $hasValue  = false;
+        $valueKeys  = ['price', 'extra_adult_price', 'stock', 'is_active', 'source'];
+        $hasValue   = false;
+        $hasNullKey = false;
         foreach ($valueKeys as $k) {
-            if (array_key_exists($k, $values)) {
-                $hasValue = true;
-                break;
+            if (!array_key_exists($k, $values)) {
+                continue;
             }
+            if ($values[$k] === null || $values[$k] === '') {
+                $hasNullKey = true;
+                $errors[] = [
+                    'code'    => 'validation_error',
+                    'field'   => "values.{$k}",
+                    'message' => "values.{$k} không được để trống",
+                ];
+                continue;
+            }
+            $hasValue = true;
         }
-        if (!$hasValue) {
+        if (!$hasValue && !$hasNullKey) {
             $errors[] = [
                 'code'    => 'validation_error',
                 'field'   => 'values',

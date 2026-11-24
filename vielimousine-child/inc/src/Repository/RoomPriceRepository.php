@@ -102,4 +102,49 @@ final class RoomPriceRepository extends AbstractRepository
         $rows = $wpdb->get_results($sql, ARRAY_A) ?: [];
         return array_map(fn(array $r) => $this->castRow($r), $rows);
     }
+
+    /**
+     * Lấy giá phòng public theo danh sách `room_ids` và khoảng ngày (chỉ `is_active = 1`),
+     * lọc trực tiếp trong SQL để không bị cắt ngầm ở ngưỡng phân trang 100/500 dòng.
+     *
+     * @param int[]  $roomIds
+     * @return array<int,array{room_id:int,date:string,price:int,stock:int}>
+     */
+    public function findActiveForRoomsInDateRange(
+        array $roomIds,
+        string $dateFrom,
+        string $dateTo,
+        int $limit = 4000,
+    ): array {
+        $roomIds = array_values(array_unique(array_filter(
+            array_map('intval', $roomIds),
+            static fn(int $id): bool => $id > 0
+        )));
+        if ($roomIds === []) {
+            return [];
+        }
+
+        global $wpdb;
+        $table  = $wpdb->prefix . $this->tableName();
+        $idPh   = implode(',', array_fill(0, count($roomIds), '%d'));
+        $params = array_merge($roomIds, [$dateFrom, $dateTo, max(1, $limit)]);
+        $sql    = $wpdb->prepare(
+            "SELECT room_id, date, price, stock
+             FROM {$table}
+             WHERE room_id IN ({$idPh})
+               AND date BETWEEN %s AND %s
+               AND is_active = 1
+             ORDER BY date ASC, room_id ASC
+             LIMIT %d",
+            ...$params
+        );
+        $rows = $wpdb->get_results($sql, ARRAY_A) ?: [];
+
+        return array_map(static fn(array $r): array => [
+            'room_id' => (int) $r['room_id'],
+            'date'    => (string) $r['date'],
+            'price'   => (int) $r['price'],
+            'stock'   => (int) $r['stock'],
+        ], $rows);
+    }
 }

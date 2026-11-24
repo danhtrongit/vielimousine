@@ -11,17 +11,17 @@ final class SurchargePriceValidation
             'surcharge_id' => 'required|int|exists:vie_surcharge,id',
             'date'         => 'required|date',
             'amount'       => 'required|float|min:0',
-            'is_active'    => 'nullable|bool',
+            'is_active'    => 'bool',
         ];
     }
 
     public static function updateRules(int $id): array
     {
         return [
-            'surcharge_id' => 'nullable|int|exists:vie_surcharge,id',
-            'date'         => 'nullable|date',
-            'amount'       => 'nullable|float|min:0',
-            'is_active'    => 'nullable|bool',
+            'surcharge_id' => 'int|exists:vie_surcharge,id',
+            'date'         => 'date',
+            'amount'       => 'float|min:0',
+            'is_active'    => 'bool',
         ];
     }
 }

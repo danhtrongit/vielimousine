@@ -9,21 +9,21 @@ final class TicketPriceValidation
     {
         return [
             'hotel_id'     => 'required|int|exists:vie_hotel,id',
-            'route_id'     => 'nullable|int|min:0',
+            'route_id'     => 'int|min:0',
             'date'         => 'required|date',
             'ticket_price' => 'required|float|min:0',
-            'is_active'    => 'nullable|bool',
+            'is_active'    => 'bool',
         ];
     }
 
     public static function updateRules(int $id): array
     {
         return [
-            'hotel_id'     => 'nullable|int|exists:vie_hotel,id',
-            'route_id'     => 'nullable|int|min:0',
-            'date'         => 'nullable|date',
-            'ticket_price' => 'nullable|float|min:0',
-            'is_active'    => 'nullable|bool',
+            'hotel_id'     => 'int|exists:vie_hotel,id',
+            'route_id'     => 'int|min:0',
+            'date'         => 'date',
+            'ticket_price' => 'float|min:0',
+            'is_active'    => 'bool',
         ];
     }
 }
