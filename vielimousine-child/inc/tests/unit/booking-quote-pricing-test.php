@@ -21,6 +21,22 @@ if (!function_exists('wp_timezone')) {
 if (!function_exists('sanitize_title')) {
     function sanitize_title(string $value): string { return strtolower(trim(preg_replace('/[^a-z0-9]+/i', '-', $value) ?? $value)); }
 }
+$GLOBALS['pricing_test_can_manage_pricing'] = false;
+if (!function_exists('current_user_can')) {
+    function current_user_can(string $cap): bool
+    {
+        return $cap === 'vie_manage_pricing' ? (bool) $GLOBALS['pricing_test_can_manage_pricing'] : true;
+    }
+}
+if (!function_exists('user_can')) {
+    function user_can(int $userId, string $cap): bool { return $userId > 0; }
+}
+if (!function_exists('wp_json_encode')) {
+    function wp_json_encode(mixed $val, int $flags = 0): string|false { return json_encode($val, $flags | JSON_UNESCAPED_UNICODE); }
+}
+if (!function_exists('get_option')) {
+    function get_option(string $name, mixed $default = false): mixed { return $name === 'blogname' ? 'Parity Brand' : $default; }
+}
 
 final class BookingQuotePricingWpdb
 {
@@ -42,14 +58,39 @@ final class BookingQuotePricingWpdb
             if ($match[0] === '%d') {
                 return (string) (int) $value;
             }
-            return $this->pdo->quote((string) $value);
+            return $value === null ? 'NULL' : $this->pdo->quote((string) $value);
         }, $sql) ?? $sql;
         return $sql;
+    }
+
+    public function insert(string $table, array $data, array|string|null $format = null): int|false
+    {
+        unset($format);
+        $cols = array_keys($data);
+        $placeholders = array_map(static fn(string $c): string => ':' . $c, $cols);
+        $stmt = $this->pdo->prepare('INSERT INTO ' . $table . ' (' . implode(', ', $cols) . ') VALUES (' . implode(', ', $placeholders) . ')');
+        foreach ($data as $c => $v) {
+            $stmt->bindValue(':' . $c, $v, $v === null ? PDO::PARAM_NULL : (is_int($v) ? PDO::PARAM_INT : PDO::PARAM_STR));
+        }
+        $stmt->execute();
+        $this->insert_id = (int) $this->pdo->lastInsertId();
+        return 1;
+    }
+
+    public function query(string $sql): int|false
+    {
+        $norm = strtoupper(trim($sql));
+        if ($norm === 'START TRANSACTION') { $this->pdo->beginTransaction(); return 0; }
+        if ($norm === 'COMMIT') { $this->pdo->commit(); return 0; }
+        if ($norm === 'ROLLBACK') { if ($this->pdo->inTransaction()) { $this->pdo->rollBack(); } return 0; }
+        $sql = preg_replace('/\s+FOR\s+UPDATE\s*$/i', '', trim($sql)) ?? trim($sql);
+        return $this->pdo->exec($sql);
     }
 
     public function get_row(string $sql, string $output = ARRAY_A): ?array
     {
         try {
+            $sql = preg_replace('/\s+FOR\s+UPDATE\s*$/i', '', trim($sql)) ?? trim($sql);
             $statement = $this->pdo->query($sql);
             $row = $statement?->fetch(PDO::FETCH_ASSOC);
             $this->last_error = '';
@@ -108,6 +149,17 @@ CREATE TABLE wp_vie_surcharge_price (
 CREATE TABLE wp_vie_ticket_price (
  id INTEGER PRIMARY KEY, hotel_id INTEGER, route_id INTEGER, date TEXT,
  ticket_price INTEGER, is_active INTEGER
+);
+CREATE TABLE wp_vie_booking_quote (
+ id INTEGER PRIMARY KEY AUTOINCREMENT, public_id TEXT NOT NULL UNIQUE, code TEXT NOT NULL UNIQUE,
+ sales_user_id INTEGER NOT NULL, customer_id INTEGER, status TEXT NOT NULL, customer_name TEXT NOT NULL,
+ customer_phone TEXT NOT NULL, customer_email TEXT, title TEXT NOT NULL, image_url TEXT,
+ greeting TEXT, trip_start TEXT, trip_end TEXT, description TEXT, inclusions TEXT, exclusions TEXT,
+ terms TEXT, contact_name TEXT, contact_phone TEXT, contact_zalo TEXT, lines TEXT NOT NULL, items TEXT,
+ discount INTEGER NOT NULL, deposit_type TEXT NOT NULL, deposit_value INTEGER NOT NULL,
+ subtotal INTEGER NOT NULL, total INTEGER NOT NULL, deposit_amount INTEGER NOT NULL,
+ paid_amount INTEGER NOT NULL DEFAULT 0, payment_review INTEGER NOT NULL DEFAULT 0,
+ valid_until TEXT, brand TEXT, published_at TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
 );
 SQL);
 
@@ -227,6 +279,113 @@ $unavailable = $calculator->quote(\Vie\DTO\QuoteRequest::fromArray([
 $same('missing room date requires a quote', true, $unavailable->requiresQuote);
 $same('pricing does not mutate stock or room prices', $beforePrices,
     $pdo->query('SELECT room_id, date, price, stock FROM wp_vie_room_price ORDER BY date')->fetchAll(PDO::FETCH_ASSOC));
+
+// BQ-8, BQ-9, BQ-12: BookingQuoteService with real PriceCalculator.
+require __DIR__ . '/../../src/Support/CostVisibility.php';
+require __DIR__ . '/../../src/Service/BookingQuote/BookingQuoteException.php';
+require __DIR__ . '/../../src/Service/BookingQuote/BookingQuotePolicy.php';
+require __DIR__ . '/../../src/Validation/Schemas/BookingQuoteValidation.php';
+require __DIR__ . '/../../src/Repository/BookingQuoteRepository.php';
+require __DIR__ . '/../../src/Service/Settings/InvoiceSettings.php';
+require __DIR__ . '/../../src/Service/BookingQuote/BookingQuoteService.php';
+
+$quoteService = new \Vie\Service\BookingQuote\BookingQuoteService(
+    new \Vie\Repository\BookingQuoteRepository(),
+    new \Vie\Service\BookingQuote\BookingQuotePolicy(),
+    new \Vie\Service\Settings\InvoiceSettings(),
+    null,
+    $calculator,
+    new \Vie\Repository\RoomRepository(),
+    new \Vie\Repository\HotelRepository(),
+);
+
+// BQ-8 & BQ-9: 2 adults + 1 free child (age 4) -> ticket_count=3, billable_seats=2, free_child_seats=1;
+// vie_sales keeps pricing_snapshot without cost_total/profit_total.
+$GLOBALS['pricing_test_can_manage_pricing'] = false;
+$comboDraft = $quoteService->createDraft([
+    'customer_name' => 'Combo Guest',
+    'customer_phone' => '0901234567',
+    'title' => 'Combo Free Child',
+    'items' => [[
+        'room_id' => 10,
+        'booking_type' => 'combo',
+        'checkin' => '2026-10-01',
+        'checkout' => '2026-10-03',
+        'adults' => 2,
+        'child_ages' => [4],
+        'user_rooms' => 1,
+    ]],
+    'discount' => 200_000,
+    'deposit_type' => 'fixed',
+    'deposit_value' => 500_000,
+    'valid_until' => '2099-10-01T12:00',
+], 5);
+$same('BQ-8: combo item exposes ticket_count=3, billable_seats=2, free_child_seats=1', [3, 2, 1], [
+    $comboDraft['items'][0]['ticket_count'] ?? null,
+    $comboDraft['items'][0]['billable_seats'] ?? null,
+    $comboDraft['items'][0]['free_child_seats'] ?? null,
+]);
+$assert(
+    'BQ-9: sales adminView retains non-sensitive pricing_snapshot while stripping cost_total/profit_total',
+    isset($comboDraft['items'][0]['pricing_snapshot']['billable_seats'])
+        && !array_key_exists('cost_total', $comboDraft['items'][0]['pricing_snapshot'])
+        && !array_key_exists('profit_total', $comboDraft['items'][0]['pricing_snapshot'])
+);
+
+// BQ-12: clearing items resets lines and zeroes subtotal/total/deposit even when discount/deposit_value are set.
+$clearedDraft = $quoteService->updateDraft($comboDraft['id'], ['items' => []], 5);
+$same('BQ-12: clearing items resets lines and zeroes financial totals', [[], 0, 0, 0], [
+    $clearedDraft['lines'],
+    $clearedDraft['subtotal'],
+    $clearedDraft['total'],
+    $clearedDraft['deposit_amount'],
+]);
+
+// BQ-12: duplicating an expired quote whose past dates have no active room prices succeeds leniently,
+// while publish still strictly enforces room_requires_quote.
+$wpdb->insert('wp_vie_booking_quote', [
+    'public_id' => str_repeat('c', 32),
+    'code' => 'BQ-EXPIRED-OLD',
+    'sales_user_id' => 5,
+    'customer_id' => null,
+    'status' => 'published',
+    'customer_name' => 'Past Guest',
+    'customer_phone' => '0909998888',
+    'customer_email' => null,
+    'title' => 'Expired Trip',
+    'lines' => wp_json_encode([['label' => 'Old Room', 'quantity' => 1, 'unit' => 'gói lưu trú', 'unit_price' => 4_000_000, 'line_total' => 4_000_000]]),
+    'items' => wp_json_encode([[
+        'room_id' => 10, 'booking_type' => 'room',
+        'checkin' => '2025-05-01', 'checkout' => '2025-05-03',
+        'adults' => 2, 'child_ages' => [], 'user_rooms' => 1,
+    ]]),
+    'discount' => 200_000,
+    'deposit_type' => 'fixed',
+    'deposit_value' => 500_000,
+    'subtotal' => 4_000_000,
+    'total' => 3_800_000,
+    'deposit_amount' => 500_000,
+    'paid_amount' => 0,
+    'payment_review' => 0,
+    'valid_until' => '2025-04-30 12:00:00',
+    'brand' => '{}',
+    'published_at' => '2025-04-20 10:00:00',
+    'created_at' => '2025-04-20 10:00:00',
+    'updated_at' => '2025-04-20 10:00:00',
+]);
+$expiredQuoteId = $wpdb->insert_id;
+$duplicatedExpired = $quoteService->duplicate($expiredQuoteId, 5);
+$same('BQ-12: duplicating expired quote with unpriceable past dates succeeds as unpriced draft', ['draft', 0, true], [
+    $duplicatedExpired['status'],
+    $duplicatedExpired['total'],
+    $duplicatedExpired['items'][0]['requires_quote'] ?? false,
+]);
+try {
+    $quoteService->publish($duplicatedExpired['id'], 5);
+    $assert('BQ-12: publish still enforces strict room_requires_quote', false, 'expected room_requires_quote');
+} catch (\Vie\Service\BookingQuote\BookingQuoteException $e) {
+    $same('BQ-12: publish still enforces strict room_requires_quote', 'room_requires_quote', $e->errorCode);
+}
 
 echo "\n--- Booking quote pricing: {$passed} passed, {$failed} failed ---\n";
 exit($failed === 0 ? 0 : 1);

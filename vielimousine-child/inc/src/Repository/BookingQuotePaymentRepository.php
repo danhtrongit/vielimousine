@@ -344,6 +344,161 @@ final class BookingQuotePaymentRepository
     }
 
     /**
+     * Caller must hold the quote row lock inside an active transaction.
+     */
+    public function lockReceiptForQuote(int $quoteId, int $receiptId): ?array
+    {
+        $this->assertPositiveId($quoteId, 'quote_id');
+        $this->assertPositiveId($receiptId, 'receipt_id');
+
+        global $wpdb;
+        $row = $wpdb->get_row(
+            $wpdb->prepare(
+                "SELECT * FROM {$this->receiptTable()} WHERE id = %d AND quote_id = %d LIMIT 1 FOR UPDATE",
+                $receiptId,
+                $quoteId,
+            ),
+            ARRAY_A,
+        );
+        $this->assertReadSucceeded('lock booking quote payment receipt');
+
+        return is_array($row) ? $this->castReceipt($row) : null;
+    }
+
+    /**
+     * Transition a review receipt to 'accepted' or 'dismissed'.
+     * Caller must hold the quote row lock inside an active transaction.
+     */
+    public function resolveReceiptChecked(int $receiptId, string $outcome): array
+    {
+        $this->assertPositiveId($receiptId, 'receipt_id');
+        if (!in_array($outcome, ['accepted', 'dismissed'], true)) {
+            throw new RepositoryException('Invalid booking quote receipt resolution outcome');
+        }
+
+        global $wpdb;
+        $result = $wpdb->query(
+            $wpdb->prepare(
+                "UPDATE {$this->receiptTable()} SET outcome = %s WHERE id = %d AND outcome = 'review'",
+                $outcome,
+                $receiptId,
+            ),
+        );
+        if ($result === false) {
+            throw new RepositoryException('Could not resolve booking quote payment receipt: ' . $wpdb->last_error);
+        }
+        if ((int) $result !== 1) {
+            throw new RepositoryException('Booking quote payment receipt is no longer pending review');
+        }
+
+        $row = $wpdb->get_row(
+            $wpdb->prepare("SELECT * FROM {$this->receiptTable()} WHERE id = %d LIMIT 1", $receiptId),
+            ARRAY_A,
+        );
+        $this->assertReadSucceeded('reload resolved booking quote payment receipt');
+        if (!is_array($row)) {
+            throw new RepositoryException('Resolved booking quote payment receipt could not be reloaded');
+        }
+
+        return $this->castReceipt($row);
+    }
+
+    /**
+     * Update an intent that was flagged 'review' for this specific transaction.
+     * Intents that were already 'paid' (e.g. extra_receipt on a paid intent) remain untouched.
+     */
+    public function resolveIntentFromReviewChecked(int $intentId, string $transactionId, string $status): void
+    {
+        $this->assertPositiveId($intentId, 'intent_id');
+        $transactionId = $this->validTransactionId($transactionId);
+        if (!in_array($status, ['paid', 'dismissed'], true)) {
+            throw new RepositoryException('Invalid intent review resolution status');
+        }
+
+        global $wpdb;
+        $result = $wpdb->query(
+            $wpdb->prepare(
+                "UPDATE {$this->intentTable()}
+                    SET status = %s, updated_at = %s
+                  WHERE id = %d AND status = 'review' AND transaction_id = %s",
+                $status,
+                $this->now(),
+                $intentId,
+                $transactionId,
+            ),
+        );
+        if ($result === false) {
+            throw new RepositoryException('Could not resolve booking quote payment intent: ' . $wpdb->last_error);
+        }
+    }
+
+    public function hasUnresolvedReviews(int $quoteId): bool
+    {
+        $this->assertPositiveId($quoteId, 'quote_id');
+
+        global $wpdb;
+        $count = $wpdb->get_var(
+            $wpdb->prepare(
+                "SELECT COUNT(*) FROM {$this->receiptTable()} WHERE quote_id = %d AND outcome = 'review'",
+                $quoteId,
+            ),
+        );
+        $this->assertReadSucceeded('count unresolved booking quote payment reviews');
+
+        return (int) $count > 0;
+    }
+
+    /**
+     * Cancel unpaid pending intents when a quote is revoked before any payment.
+     */
+    public function cancelPendingForQuote(int $quoteId): int
+    {
+        $this->assertPositiveId($quoteId, 'quote_id');
+
+        global $wpdb;
+        $result = $wpdb->query(
+            $wpdb->prepare(
+                "UPDATE {$this->intentTable()}
+                    SET status = 'cancelled', updated_at = %s
+                  WHERE quote_id = %d AND status = 'pending'",
+                $this->now(),
+                $quoteId,
+            ),
+        );
+        if ($result === false) {
+            throw new RepositoryException('Could not cancel pending booking quote payment intents: ' . $wpdb->last_error);
+        }
+
+        return (int) $result;
+    }
+
+    /**
+     * @return list<array<string,mixed>>
+     */
+    public function acceptedReceipts(int $quoteId): array
+    {
+        $this->assertPositiveId($quoteId, 'quote_id');
+
+        global $wpdb;
+        $rows = $wpdb->get_results(
+            $wpdb->prepare(
+                "SELECT * FROM {$this->receiptTable()} WHERE quote_id = %d AND outcome = 'accepted' ORDER BY id ASC",
+                $quoteId,
+            ),
+            ARRAY_A,
+        );
+        $this->assertReadSucceeded('load accepted booking quote payment receipts');
+
+        $out = [];
+        foreach (is_array($rows) ? $rows : [] as $row) {
+            if (is_array($row)) {
+                $out[] = $this->castReceipt($row);
+            }
+        }
+        return $out;
+    }
+
+    /**
      * Admin-facing intent history. Receipt audit entries are nested so extra
      * and mismatched receipts remain inspectable without fabricating intents.
      *

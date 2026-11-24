@@ -8,6 +8,7 @@ use Vie\Http\RateLimiter;
 use Vie\Service\BookingQuote\BookingQuoteException;
 use Vie\Service\BookingQuote\BookingQuotePaymentService;
 use Vie\Service\BookingQuote\BookingQuoteService;
+use Vie\Service\Order\QuotePaymentOrderSync;
 use Vie\Support\ResponseEnvelope;
 
 final class PublicBookingQuoteController
@@ -19,17 +20,19 @@ final class PublicBookingQuoteController
         }
 
         try {
-            $view = Container::get(BookingQuoteService::class)->getPublic(
-                strtolower(trim((string) $request->get_param('public_id')))
-            );
+            $publicId = strtolower(trim((string) $request->get_param('public_id')));
+            $view = Container::get(BookingQuoteService::class)->getPublic($publicId);
+            if (!array_key_exists('converted_order_code', $view)) {
+                $view['converted_order_code'] = QuotePaymentOrderSync::findConvertedOrderCodeByPublicId($publicId);
+            }
             return ResponseEnvelope::success($view);
         } catch (BookingQuoteException $e) {
             if ($e->httpStatus === 404) {
                 return ResponseEnvelope::notFound('Báo giá');
             }
             return self::exception($e);
-        } catch (\Throwable) {
-            return self::internalError();
+        } catch (\Throwable $e) {
+            return self::internalError($e);
         }
     }
 
@@ -58,8 +61,8 @@ final class PublicBookingQuoteController
                 return ResponseEnvelope::notFound('Báo giá');
             }
             return self::exception($e);
-        } catch (\Throwable) {
-            return self::internalError();
+        } catch (\Throwable $e) {
+            return self::internalError($e);
         }
     }
 
@@ -72,12 +75,17 @@ final class PublicBookingQuoteController
         ]], $e->httpStatus);
     }
 
-    private static function internalError(): \WP_REST_Response
+    private static function internalError(?\Throwable $e = null): \WP_REST_Response
     {
+        $cid = function_exists('wp_generate_uuid4') ? wp_generate_uuid4() : bin2hex(random_bytes(8));
+        if ($e !== null) {
+            error_log(sprintf('[vie][cid:%s] PublicBookingQuoteController: %s', $cid, $e->getMessage()));
+        }
         return ResponseEnvelope::error([[
             'code' => 'booking_quote_error',
             'field' => null,
             'message' => 'Không thể xử lý báo giá lúc này. Vui lòng thử lại.',
+            'meta' => ['correlation_id' => $cid],
         ]], 500);
     }
 }

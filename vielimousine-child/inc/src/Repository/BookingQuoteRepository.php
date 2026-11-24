@@ -62,6 +62,8 @@ final class BookingQuoteRepository extends AbstractRepository
     {
         return [
             'status' => ['type' => 'exact', 'column' => 'status'],
+            'payment_review' => ['type' => 'bool', 'column' => 'payment_review'],
+            'customer_id' => ['type' => 'exact', 'column' => 'customer_id'],
             'q' => ['type' => 'search'],
         ];
     }
@@ -116,13 +118,34 @@ final class BookingQuoteRepository extends AbstractRepository
             $values[] = $status;
             $filters['status'] = $status;
         } elseif ($status === 'expired') {
-            $where[] = "status = 'published' AND paid_amount = 0 AND valid_until IS NOT NULL AND valid_until <= %s";
+            $where[] = "status = 'published' AND paid_amount = 0 AND payment_review = 0 AND valid_until IS NOT NULL AND valid_until <= %s";
             $values[] = $now;
             $filters['status'] = 'expired';
         } elseif ($status === 'published') {
-            $where[] = "status = 'published' AND (paid_amount > 0 OR valid_until IS NULL OR valid_until > %s)";
+            $where[] = "status = 'published' AND (paid_amount > 0 OR payment_review = 1 OR valid_until IS NULL OR valid_until > %s)";
             $values[] = $now;
             $filters['status'] = 'published';
+        }
+
+        if (isset($params['payment_review']) && $params['payment_review'] !== '') {
+            $reviewBool = is_bool($params['payment_review'])
+                ? $params['payment_review']
+                : filter_var($params['payment_review'], FILTER_VALIDATE_BOOLEAN, FILTER_NULL_ON_FAILURE);
+            if ($reviewBool !== null) {
+                $where[] = 'payment_review = %d';
+                $values[] = $reviewBool ? 1 : 0;
+                $filters['payment_review'] = $reviewBool;
+            }
+        }
+
+        if (isset($params['customer_id']) && is_scalar($params['customer_id']) && trim((string) $params['customer_id']) !== '') {
+            $rawCustomerId = trim((string) $params['customer_id']);
+            if ((is_int($params['customer_id']) && $params['customer_id'] > 0) || (ctype_digit($rawCustomerId) && (int) $rawCustomerId > 0)) {
+                $customerId = (int) $rawCustomerId;
+                $where[] = 'customer_id = %d';
+                $values[] = $customerId;
+                $filters['customer_id'] = $customerId;
+            }
         }
 
         $pageRaw = $params['page'] ?? 1;
@@ -234,10 +257,11 @@ final class BookingQuoteRepository extends AbstractRepository
     public function create(array $data): array
     {
         global $wpdb;
-        $insert = $this->encodeJsonFields($this->filterFillable($data));
+        $insert = $this->normalizeInsertFields($this->filterFillable($data));
         $insert['created_at'] = current_time('mysql');
         $insert['updated_at'] = current_time('mysql');
-        $result = $wpdb->insert($this->table(), $insert);
+        $formats = $this->formatsForInsert($insert);
+        $result = $wpdb->insert($this->table(), $insert, $formats);
         if ($result === false || (int) $wpdb->insert_id <= 0) {
             throw new RepositoryException('Booking quote insert failed');
         }
@@ -343,5 +367,32 @@ final class BookingQuoteRepository extends AbstractRepository
             $values[] = $value;
         }
         return [implode(', ', $parts), $values];
+    }
+
+    private function normalizeInsertFields(array $data): array
+    {
+        $data = $this->encodeJsonFields($data);
+        $casts = $this->casts();
+        foreach ($data as $column => &$value) {
+            $cast = $casts[$column] ?? null;
+            if ($cast === 'bool') {
+                $value = !empty($value) ? 1 : 0;
+            } elseif ($cast === 'int' && $value !== null) {
+                $value = (int) $value;
+            }
+        }
+        return $data;
+    }
+
+    /** @return list<string> */
+    private function formatsForInsert(array $insert): array
+    {
+        $casts = $this->casts();
+        $formats = [];
+        foreach ($insert as $column => $value) {
+            $cast = $casts[$column] ?? null;
+            $formats[] = ($cast === 'int' || $cast === 'bool' || is_int($value)) ? '%d' : '%s';
+        }
+        return $formats;
     }
 }

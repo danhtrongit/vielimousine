@@ -39,7 +39,11 @@ final class QuoteController
             $req       = QuoteRequest::fromArray($v->validated());
             $calc      = Container::get(PriceCalculator::class);
             // checkStock=true: thiếu quỹ phòng → "Liên hệ báo giá" (báo giá hiển thị).
-            $breakdown = $calc->quote($req, true);
+            // enforceActive: khách public không được báo giá phòng/khách sạn tạm ngưng bán;
+            // nhân viên có quyền tạo đơn/báo giá vẫn xem được giá để thao tác nội bộ.
+            $isStaff   = function_exists('current_user_can')
+                && (current_user_can('vie_create_orders') || current_user_can('vie_create_booking_quotes'));
+            $breakdown = $calc->quote($req, true, !$isStaff);
             // KHÔNG lộ cost_total (giá vốn) ra response public — chỉ trả bản công khai.
             return ResponseEnvelope::success($breakdown->toPublicArray());
         } catch (RepositoryException $e) {

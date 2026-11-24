@@ -98,22 +98,33 @@ $same(
     'published',
     $policy->effectiveStatus($quote(['paid_amount' => 3_000_000]), $expiryTimestamp + 86_400)
 );
+$same(
+    'pending payment review keeps unpaid quote active as published after expiry',
+    'published',
+    $policy->effectiveStatus($quote(['paid_amount' => 0, 'payment_review' => true]), $expiryTimestamp + 86_400)
+);
 $same('missing expiry does not invent a deadline', 'published', $policy->effectiveStatus($quote(['valid_until' => null]), $expiryTimestamp));
 $same('invalid expiry does not depend on process timezone', 'published', $policy->effectiveStatus($quote(['valid_until' => 'not-a-date']), $expiryTimestamp));
 $same('expiry is serialized with WordPress timezone', '2026-09-22T12:00:00+07:00', $policy->expiresAt($quote()));
 $same('empty expiry serializes as null', null, $policy->expiresAt($quote(['valid_until' => ''])));
 
-// Payment status is calculated from server amounts; a review flag always wins.
+// Payment status is calculated from server amounts; full payment is never downgraded by an extra review receipt.
 $same('zero payment is unpaid', 'unpaid', $policy->paymentStatus($quote()));
-$same('payment below deposit remains unpaid', 'unpaid', $policy->paymentStatus($quote(['paid_amount' => 2_999_999])));
+$same('R2B-7: accepted underpaid deposit (1M < 3M deposit) is deposit_paid', 'deposit_paid', $policy->paymentStatus($quote(['paid_amount' => 1_000_000])));
+$same('R2B-7: any positive payment below total without review is deposit_paid', 'deposit_paid', $policy->paymentStatus($quote(['paid_amount' => 2_999_999])));
 $same('deposit threshold is deposit paid', 'deposit_paid', $policy->paymentStatus($quote(['paid_amount' => 3_000_000])));
 $same('payment between deposit and total is deposit paid', 'deposit_paid', $policy->paymentStatus($quote(['paid_amount' => 6_000_000])));
 $same('full payment is paid', 'paid', $policy->paymentStatus($quote(['paid_amount' => 10_000_000])));
 $same('overpayment is still paid', 'paid', $policy->paymentStatus($quote(['paid_amount' => 11_000_000])));
 $same(
-    'review flag takes precedence over a full payment',
-    'review_required',
+    'extra receipt review flag does not downgrade a fully paid quote',
+    'paid',
     $policy->paymentStatus($quote(['paid_amount' => 10_000_000, 'payment_review' => true]))
+);
+$same(
+    'review flag takes precedence over partial/deposit payment',
+    'review_required',
+    $policy->paymentStatus($quote(['paid_amount' => 3_000_000, 'payment_review' => true]))
 );
 
 // Remaining and due amounts never become negative and switch from deposit to balance.
@@ -226,6 +237,20 @@ $invalid('same host over HTTP is rejected', 'image_url', static fn() => BookingQ
 $invalid('protocol-relative image is rejected', 'image_url', static fn() => BookingQuoteValidation::normalize([
     'image_url' => '//vielimousine.test/quote.jpg',
 ]));
+$invalid('backslash-prefixed ambiguous image path is rejected', 'image_url', static fn() => BookingQuoteValidation::normalize([
+    'image_url' => '/\\evil.example/quote.jpg',
+]));
+$invalid('stay exceeding 30 nights is rejected', 'items.0.checkout', static fn() => BookingQuoteValidation::normalize([
+    'items' => [[
+        'room_id' => 10,
+        'booking_type' => 'room',
+        'checkin' => '2026-10-01',
+        'checkout' => '2026-11-01',
+        'adults' => 2,
+        'child_ages' => [],
+        'user_rooms' => 1,
+    ]],
+]));
 $invalid('embedded URL credentials are rejected', 'image_url', static fn() => BookingQuoteValidation::normalize([
     'image_url' => 'https://user:secret@vielimousine.test/quote.jpg',
 ]));
@@ -308,6 +333,10 @@ try {
 
 $invalid('customer name is required to publish', 'customer_name', static fn() => BookingQuoteValidation::assertPublishable(
     array_merge($publishable, ['customer_name' => '']),
+    $expiryTimestamp - 1
+));
+$invalid('customer phone is required to publish', 'customer_phone', static fn() => BookingQuoteValidation::assertPublishable(
+    array_merge($publishable, ['customer_phone' => '']),
     $expiryTimestamp - 1
 ));
 $invalid('at least one positive line is required', 'lines', static fn() => BookingQuoteValidation::assertPublishable(
@@ -428,6 +457,64 @@ foreach ([
 ] as $forbidden) {
     $same("public projection omits {$forbidden}", false, array_key_exists($forbidden, $public));
 }
+
+if (!function_exists('get_option')) {
+    function get_option(string $name, mixed $default = false): mixed
+    {
+        return $name === 'blogname' ? 'Vie Limousine' : $default;
+    }
+}
+$nullBrandPublic = $service->publicView(array_merge($projectionSource, ['brand' => null]));
+$assert(
+    'public projection falls back to brand snapshot when brand is null',
+    is_array($nullBrandPublic['brand'] ?? null) && ($nullBrandPublic['brand']['company_name'] ?? '') === 'Vie Limousine'
+);
+
+// R2B-2 & R2B-7: next_purpose and converted-order due/checkout caps in policy and views.
+$same('R2B-7: nextPurpose is deposit on active unpaid quote', 'deposit', $policy->nextPurpose($quote(), $expiryTimestamp - 1));
+$same('R2B-7: nextPurpose is balance after underpaid 1M deposit', 'balance', $policy->nextPurpose($quote(['paid_amount' => 1_000_000]), $expiryTimestamp - 1));
+$same('R2B-7: nextPurpose is null when quote is in review', null, $policy->nextPurpose($quote(['payment_review' => true]), $expiryTimestamp - 1));
+$same('R2B-7: nextPurpose is null when quote is fully paid', null, $policy->nextPurpose($quote(['paid_amount' => 10_000_000]), $expiryTimestamp - 1));
+$same(
+    'R2B-2: policy dueAmount caps 7M quote balance to 5M when converted order has 2M coupon (8M total, 3M paid)',
+    5_000_000,
+    $policy->dueAmount($quote(['paid_amount' => 3_000_000]), ['total' => 8_000_000, 'paid_amount' => 3_000_000])
+);
+$same(
+    'R2B-2: policy canCheckout is false and dueAmount is 0 when converted order is settled',
+    [0, false, null],
+    [
+        $policy->dueAmount($quote(['paid_amount' => 3_000_000]), ['total' => 8_000_000, 'paid_amount' => 8_000_000]),
+        $policy->canCheckout($quote(['paid_amount' => 3_000_000]), $expiryTimestamp - 1, ['total' => 8_000_000, 'paid_amount' => 8_000_000]),
+        $policy->nextPurpose($quote(['paid_amount' => 3_000_000]), $expiryTimestamp - 1, ['total' => 8_000_000, 'paid_amount' => 8_000_000]),
+    ]
+);
+
+$underpaidViewSource = array_merge($projectionSource, [
+    'total' => 10_000_000,
+    'deposit_amount' => 3_000_000,
+    'paid_amount' => 1_000_000,
+    'payment_review' => false,
+    'valid_until' => '2099-12-31 23:59:59',
+]);
+$underpaidPublic = $service->publicView($underpaidViewSource);
+$underpaidAdmin  = $service->adminView($underpaidViewSource);
+$same('R2B-7: publicView exposes deposit_paid, 9M due_amount, and balance next_purpose after 1M deposit', [
+    'deposit_paid', 9_000_000, true, 'balance',
+], [
+    $underpaidPublic['payment_status'] ?? null,
+    $underpaidPublic['due_amount'] ?? null,
+    $underpaidPublic['can_checkout'] ?? null,
+    $underpaidPublic['next_purpose'] ?? null,
+]);
+$same('R2B-7: adminView exposes deposit_paid, 9M due_amount, and balance next_purpose after 1M deposit', [
+    'deposit_paid', 9_000_000, true, 'balance',
+], [
+    $underpaidAdmin['payment_status'] ?? null,
+    $underpaidAdmin['due_amount'] ?? null,
+    $underpaidAdmin['can_checkout'] ?? null,
+    $underpaidAdmin['next_purpose'] ?? null,
+]);
 
 echo "\n--- Booking quote domain: {$pass} passed, {$fail} failed ---\n";
 exit($fail === 0 ? 0 : 1);

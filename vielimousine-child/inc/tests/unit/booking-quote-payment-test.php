@@ -40,6 +40,32 @@ namespace {
         return $url . (str_contains($url, '?') ? '&' : '?') . http_build_query($args);
     }
 
+    /** @var array<int,list<string>> */
+    $GLOBALS['booking_quote_payment_user_caps'] = [
+        10 => ['vie_create_booking_quotes', 'vie_view_own_booking_quotes'],
+        20 => ['vie_create_booking_quotes', 'vie_view_own_booking_quotes'],
+        99 => ['vie_create_booking_quotes', 'vie_view_all_booking_quotes'],
+    ];
+
+    function user_can(int $userId, string $cap): bool
+    {
+        return in_array($cap, $GLOBALS['booking_quote_payment_user_caps'][$userId] ?? [], true);
+    }
+
+    /** @var list<array{hook:string,args:array<int,mixed>,commits:int,in_tx:bool}> */
+    $GLOBALS['booking_quote_dispatched_hooks'] = [];
+
+    function do_action(string $tag, mixed ...$args): void
+    {
+        $wpdb = $GLOBALS['wpdb'] ?? null;
+        $GLOBALS['booking_quote_dispatched_hooks'][] = [
+            'hook'    => $tag,
+            'args'    => $args,
+            'commits' => $wpdb instanceof BookingQuotePaymentTestWpdb ? $wpdb->commits : 0,
+            'in_tx'   => $wpdb instanceof BookingQuotePaymentTestWpdb ? $wpdb->inTransaction : false,
+        ];
+    }
+
     final class BookingQuotePaymentTestWpdb
     {
         /** @var list<object> */
@@ -48,6 +74,7 @@ namespace {
         public int $commits = 0;
         public int $rollbacks = 0;
         public bool $failCommit = false;
+        public bool $inTransaction = false;
 
         public function register(object $participant): void
         {
@@ -59,6 +86,7 @@ namespace {
             $command = strtoupper(trim($sql));
             if ($command === 'START TRANSACTION') {
                 $this->starts++;
+                $this->inTransaction = true;
                 foreach ($this->participants as $participant) {
                     $participant->beginTestTransaction();
                 }
@@ -70,6 +98,7 @@ namespace {
                     return false;
                 }
                 $this->commits++;
+                $this->inTransaction = false;
                 foreach ($this->participants as $participant) {
                     $participant->commitTestTransaction();
                 }
@@ -77,6 +106,7 @@ namespace {
             }
             if ($command === 'ROLLBACK') {
                 $this->rollbacks++;
+                $this->inTransaction = false;
                 foreach ($this->participants as $participant) {
                     $participant->rollbackTestTransaction();
                 }
@@ -102,6 +132,47 @@ namespace {
 }
 
 namespace Vie\Repository {
+    class RepositoryException extends \RuntimeException {}
+
+    final class ActivityLogRepository
+    {
+        /** @var list<array<string,mixed>> */
+        public array $entries = [];
+
+        public function create(array $data): array
+        {
+            $this->entries[] = $data;
+            return $data + ['id' => count($this->entries)];
+        }
+    }
+
+    final class OrderRepository
+    {
+        /** @var list<array<string,mixed>> */
+        public array $orders = [];
+
+        /** @param list<array<string,mixed>> $orders */
+        public function __construct(array $orders = [])
+        {
+            $this->orders = $orders;
+        }
+
+        public function findActiveByBookingQuoteId(int $quoteId, ?int $excludeOrderId = null, bool $forUpdate = false): ?array
+        {
+            unset($forUpdate);
+            foreach ($this->orders as $order) {
+                $id = (int) ($order['id'] ?? 0);
+                if ($excludeOrderId !== null && $excludeOrderId > 0 && $id === $excludeOrderId) {
+                    continue;
+                }
+                if ((int) ($order['booking_quote_id'] ?? 0) === $quoteId && ($order['status'] ?? '') !== 'cancelled') {
+                    return $order;
+                }
+            }
+            return null;
+        }
+    }
+
     /** In-memory quote store matching the production service's repository API. */
     final class BookingQuoteRepository
     {
@@ -114,6 +185,18 @@ namespace Vie\Repository {
         public function __construct(array $quote)
         {
             $this->quotes[(int) $quote['id']] = $quote;
+        }
+
+        public function canUserAccess(int $userId, array $quote): bool
+        {
+            if ($userId <= 0) {
+                return false;
+            }
+            if (\user_can($userId, 'vie_view_all_booking_quotes')) {
+                return true;
+            }
+            return \user_can($userId, 'vie_view_own_booking_quotes')
+                && (int) ($quote['sales_user_id'] ?? 10) === $userId;
         }
 
         public function lockForUpdateByPublicId(string $publicId): ?array
@@ -172,6 +255,7 @@ namespace Vie\Repository {
         public array $receipts = [];
         /** @var array<string,array<string,mixed>> */
         public array $externalTransactionUsages = [];
+        public bool $failNextFindByInvoice = false;
         /** @var null|array{intents:array,receipts:array,next_intent:int,next_receipt:int} */
         private ?array $snapshot = null;
         private int $nextIntentId = 1;
@@ -210,6 +294,10 @@ namespace Vie\Repository {
 
         public function findByInvoice(string $invoice): ?array
         {
+            if ($this->failNextFindByInvoice) {
+                $this->failNextFindByInvoice = false;
+                throw new RepositoryException('Simulated findByInvoice read error');
+            }
             foreach ($this->intents as $intent) {
                 if ($intent['invoice'] === $invoice) {
                     return $intent;
@@ -305,6 +393,40 @@ namespace Vie\Repository {
             return $total;
         }
 
+        public function lockReceiptForQuote(int $quoteId, int $receiptId): ?array
+        {
+            $rcpt = $this->receipts[$receiptId] ?? null;
+            return ($rcpt !== null && (int) $rcpt['quote_id'] === $quoteId) ? $rcpt : null;
+        }
+
+        public function resolveReceiptChecked(int $receiptId, string $outcome): array
+        {
+            if (!isset($this->receipts[$receiptId]) || $this->receipts[$receiptId]['outcome'] !== 'review') {
+                throw new RepositoryException('Receipt not in review');
+            }
+            $this->receipts[$receiptId]['outcome'] = $outcome;
+            return $this->receipts[$receiptId];
+        }
+
+        public function resolveIntentFromReviewChecked(int $intentId, string $transactionId, string $status): void
+        {
+            if (isset($this->intents[$intentId])
+                && $this->intents[$intentId]['status'] === 'review'
+                && ($this->intents[$intentId]['transaction_id'] ?? null) === $transactionId) {
+                $this->intents[$intentId]['status'] = $status;
+            }
+        }
+
+        public function hasUnresolvedReviews(int $quoteId): bool
+        {
+            foreach ($this->receipts as $receipt) {
+                if ((int) $receipt['quote_id'] === $quoteId && $receipt['outcome'] === 'review') {
+                    return true;
+                }
+            }
+            return false;
+        }
+
         public function history(int $quoteId): array
         {
             return array_values(array_filter(
@@ -363,8 +485,8 @@ namespace {
         echo "  ✗ {$name}" . ($detail !== '' ? " — {$detail}" : '') . "\n"; $fail++;
     };
 
-    /** @return array{0:BookingQuotePaymentService,1:BookingQuoteRepository,2:BookingQuotePaymentRepository,3:BookingQuotePaymentTestWpdb} */
-    $fixture = static function (array $override = []): array {
+    /** @return array{0:BookingQuotePaymentService,1:BookingQuoteRepository,2:BookingQuotePaymentRepository,3:BookingQuotePaymentTestWpdb,4:\Vie\Repository\ActivityLogRepository,5:\Vie\Repository\OrderRepository} */
+    $fixture = static function (array $override = [], array $orders = []): array {
         $GLOBALS['booking_quote_payment_options'] = [
             'vie_invoice_settings' => json_encode([
                 'bank_name' => 'Test Bank', 'bank_code' => 'VCB',
@@ -373,13 +495,15 @@ namespace {
         ];
         $quote = array_merge([
             'id' => 7, 'public_id' => '0123456789abcdef0123456789abcdef',
-            'code' => 'VQ-2026-0001', 'status' => 'published',
+            'code' => 'VQ-2026-0001', 'sales_user_id' => 10, 'status' => 'published',
             'title' => 'Ha Long package', 'total' => 1_000_000,
             'deposit_amount' => 300_000, 'paid_amount' => 0,
             'payment_review' => false, 'valid_until' => '2099-12-31 23:59:59',
         ], $override);
         $quoteRepo = new BookingQuoteRepository($quote);
         $paymentRepo = new BookingQuotePaymentRepository();
+        $activityLog = new \Vie\Repository\ActivityLogRepository();
+        $orderRepo = new \Vie\Repository\OrderRepository($orders);
         $wpdb = new BookingQuotePaymentTestWpdb();
         $wpdb->register($quoteRepo); $wpdb->register($paymentRepo); $GLOBALS['wpdb'] = $wpdb;
         $service = new BookingQuotePaymentService(
@@ -388,8 +512,10 @@ namespace {
             $quoteRepo,
             $paymentRepo,
             new BookingQuotePolicy(),
+            $activityLog,
+            $orderRepo,
         );
-        return [$service, $quoteRepo, $paymentRepo, $wpdb];
+        return [$service, $quoteRepo, $paymentRepo, $wpdb, $activityLog, $orderRepo];
     };
 
     $payload = static function (string $invoice, string $transactionId, int|string $amount = 300_000, string $account = '012345678901', string $type = 'in'): array {
@@ -471,6 +597,233 @@ namespace {
     $storageError = $service->processWebhook($payload($invoice, 'TX-ROLLBACK'), null, 80);
     $intent = array_values($paymentRepo->intents)[0];
     $assert('failed financial transaction is retryable and atomic', $storageError === ['accepted' => false, 'reason' => 'storage_error', 'retryable' => true] && $wpdb->rollbacks === 1 && $paymentRepo->receipts === [] && $intent['status'] === 'pending' && $quoteRepo->quotes[7]['paid_amount'] === 0);
+
+    // Post-commit hooks: accepted payment fires vie_quote_payment_received once after commit;
+    // idempotent replay fires nothing; review outcome fires vie_payment_needs_review after commit;
+    // rolled-back storage failure fires nothing.
+    [$service, $quoteRepo, $paymentRepo, $wpdb] = $fixture();
+    $invoice = (string) $service->checkout('0123456789abcdef0123456789abcdef')['transfer']['memo'];
+    $commitsBeforePay = $wpdb->commits;
+    $GLOBALS['booking_quote_dispatched_hooks'] = [];
+    $hookPaid = $service->processWebhook(array_merge(
+        $payload($invoice, 'TX-HOOK-PAID-1', 300_000),
+        ['content' => 'Khach chuyen khoan ' . $invoice, 'referenceCode' => 'REF-HOOK-1'],
+    ), '127.0.0.1', 90);
+    $hooks = $GLOBALS['booking_quote_dispatched_hooks'];
+    $assert(
+        'accepted payment fires vie_quote_payment_received exactly once after commit',
+        $hookPaid === ['accepted' => true, 'reason' => null]
+            && count($hooks) === 1
+            && $hooks[0]['hook'] === \Vie\Service\HookRegistry::QUOTE_PAYMENT_RECEIVED
+            && $hooks[0]['in_tx'] === false
+            && $hooks[0]['commits'] === $commitsBeforePay + 1
+            && $hooks[0]['args'][0] === 7
+            && ($hooks[0]['args'][1]['received_amount'] ?? null) === 300_000
+            && ($hooks[0]['args'][1]['purpose'] ?? null) === 'deposit'
+            && ($hooks[0]['args'][1]['memo'] ?? null) === 'Khach chuyen khoan ' . $invoice
+            && ($hooks[0]['args'][2]['paid_amount'] ?? null) === 300_000,
+        json_encode($hooks),
+    );
+
+    $GLOBALS['booking_quote_dispatched_hooks'] = [];
+    $hookReplay = $service->processWebhook(array_merge(
+        $payload($invoice, 'TX-HOOK-PAID-1', 300_000),
+        ['content' => 'Khach chuyen khoan ' . $invoice, 'referenceCode' => 'REF-HOOK-1'],
+    ), '127.0.0.1', 91);
+    $assert(
+        'idempotent replay of accepted payment does not fire any hook',
+        $hookReplay === ['accepted' => true, 'reason' => 'duplicate_ignored']
+            && $GLOBALS['booking_quote_dispatched_hooks'] === [],
+    );
+
+    [$reviewSvc, $reviewQuoteRepo, $reviewPaymentRepo, $reviewWpdb] = $fixture();
+    $reviewInvoice = (string) $reviewSvc->checkout('0123456789abcdef0123456789abcdef')['transfer']['memo'];
+    $commitsBeforeReview = $reviewWpdb->commits;
+    $GLOBALS['booking_quote_dispatched_hooks'] = [];
+    $hookReview = $reviewSvc->processWebhook(array_merge(
+        $payload($reviewInvoice, 'TX-HOOK-REVIEW-1', 250_000),
+        ['content' => 'Chuyen thieu ' . $reviewInvoice, 'referenceCode' => 'REF-HOOK-REV-1'],
+    ), '127.0.0.1', 92);
+    $reviewHooks = $GLOBALS['booking_quote_dispatched_hooks'];
+    $assert(
+        'review outcome fires vie_payment_needs_review once after commit with context',
+        $hookReview === ['accepted' => true, 'reason' => 'review_required']
+            && count($reviewHooks) === 1
+            && $reviewHooks[0]['hook'] === \Vie\Service\HookRegistry::PAYMENT_NEEDS_REVIEW
+            && $reviewHooks[0]['in_tx'] === false
+            && $reviewHooks[0]['commits'] === $commitsBeforeReview + 1
+            && ($reviewHooks[0]['args'][0]['source'] ?? null) === 'quote'
+            && ($reviewHooks[0]['args'][0]['reason'] ?? null) === 'amount_mismatch'
+            && ($reviewHooks[0]['args'][0]['amount'] ?? null) === 250_000
+            && ($reviewHooks[0]['args'][0]['matched_id'] ?? null) === 7
+            && ($reviewHooks[0]['args'][0]['transaction_id'] ?? null) === 'TX-HOOK-REVIEW-1',
+        json_encode($reviewHooks),
+    );
+
+    $GLOBALS['booking_quote_dispatched_hooks'] = [];
+    $reviewReplay = $reviewSvc->processWebhook(array_merge(
+        $payload($reviewInvoice, 'TX-HOOK-REVIEW-1', 250_000),
+        ['content' => 'Chuyen thieu ' . $reviewInvoice, 'referenceCode' => 'REF-HOOK-REV-1'],
+    ), '127.0.0.1', 93);
+    $assert(
+        'idempotent replay of review receipt does not fire vie_payment_needs_review again',
+        $reviewReplay === ['accepted' => true, 'reason' => 'duplicate_ignored']
+            && $GLOBALS['booking_quote_dispatched_hooks'] === [],
+    );
+
+    [$failSvc, $failQuoteRepo] = $fixture();
+    $failInvoice = (string) $failSvc->checkout('0123456789abcdef0123456789abcdef')['transfer']['memo'];
+    $failQuoteRepo->failNextFinancialUpdate = true;
+    $GLOBALS['booking_quote_dispatched_hooks'] = [];
+    $failOut = $failSvc->processWebhook($payload($failInvoice, 'TX-HOOK-FAIL', 300_000), null, 94);
+    $assert(
+        'rolled-back transaction fires no hooks',
+        ($failOut['reason'] ?? '') === 'storage_error' && $GLOBALS['booking_quote_dispatched_hooks'] === [],
+    );
+
+    // BQ-14: VQ code extraction from transfer content (empty code, lowercase, separators) + findByInvoice inside try + ActivityLog.
+    [$contentSvc, $contentQuoteRepo, $contentPaymentRepo, $contentWpdb, $contentActivity] = $fixture();
+    $rawInvoice = (string) $contentSvc->checkout('0123456789abcdef0123456789abcdef')['transfer']['memo'];
+    $hyphenLower = strtolower(substr($rawInvoice, 0, 2) . '-' . substr($rawInvoice, 2, 15) . '_' . substr($rawInvoice, 17));
+    $contentAccepted = $contentSvc->processWebhook([
+        'id' => 'TX-CONTENT-EXTRACT-1',
+        'code' => '',
+        'content' => 'MBVCB.8899. ' . $hyphenLower . '.CT tu NGUYEN VAN A',
+        'transferType' => 'in',
+        'transferAmount' => 300_000,
+        'accountNumber' => '012345678901',
+    ], '127.0.0.1', 95);
+    $assert(
+        'BQ-14: empty code extracts case-insensitive separated VQ invoice from content and logs activity',
+        $contentAccepted === ['accepted' => true, 'reason' => null]
+            && $contentQuoteRepo->quotes[7]['paid_amount'] === 300_000
+            && count($contentActivity->entries) === 1
+            && ($contentActivity->entries[0]['action'] ?? null) === 'booking_quote_payment_accepted',
+    );
+
+    $contentPaymentRepo->failNextFindByInvoice = true;
+    $prefetchError = $contentSvc->processWebhook($payload($rawInvoice, 'TX-PREFETCH-FAIL', 300_000), null, 96);
+    $assert(
+        'BQ-14: findByInvoice read failure is caught inside try and marked retryable storage_error',
+        $prefetchError === ['accepted' => false, 'reason' => 'storage_error', 'retryable' => true]
+            && $contentWpdb->rollbacks === 0,
+    );
+
+    // BQ-6: extra receipt on fully paid quote keeps paymentStatus === 'paid', and resolveReview reconciles accept/dismiss.
+    [$resSvc, $resQuoteRepo, $resPayRepo, $resWpdb, $resActivity] = $fixture();
+    $policyCheck = new BookingQuotePolicy();
+    $depInv = (string) $resSvc->checkout('0123456789abcdef0123456789abcdef')['transfer']['memo'];
+    $resSvc->processWebhook($payload($depInv, 'TX-RES-DEP', 280_000), null, 97); // mismatch -> review
+    $assert('BQ-6: mismatched deposit blocks checkout until resolved', $policyCheck->canCheckout($resQuoteRepo->quotes[7]) === false);
+
+    // Non-owner sale (20) cannot resolve Sale 10's quote
+    try {
+        $resSvc->resolveReview(7, 1, 'accept', 20);
+        $assert('BQ-6: non-owner sale cannot resolve payment review', false);
+    } catch (BookingQuoteException $e) {
+        $assert('BQ-6: non-owner sale cannot resolve payment review', $e->httpStatus === 403 && $e->errorCode === 'forbidden');
+    }
+
+    // Owner sale (10) accepts the review receipt -> paid_amount becomes 280_000, review flag clears, checkout re-enabled for balance!
+    $resolvedAccept = $resSvc->resolveReview(7, 1, 'accept', 10);
+    $assert(
+        'BQ-6: resolveReview(accept) credits receipt via sumPaid, clears payment_review, re-enables checkout, and logs activity',
+        $resolvedAccept['paid_amount'] === 280_000
+            && $resolvedAccept['payment_review'] === false
+            && $policyCheck->canCheckout($resolvedAccept) === true
+            && $policyCheck->dueAmount($resolvedAccept) === 720_000
+            && ($resActivity->entries[count($resActivity->entries) - 1]['action'] ?? null) === 'booking_quote_payment_review_accepted',
+    );
+
+    // Pay remaining 720_000 -> total 1_000_000 (paid), then receive extra transfer -> stays 'paid', then admin (99) dismisses extra receipt.
+    $balInv = (string) $resSvc->checkout('0123456789abcdef0123456789abcdef')['transfer']['memo'];
+    $resSvc->processWebhook($payload($balInv, 'TX-RES-BAL', 720_000), null, 98);
+    $resSvc->processWebhook($payload($balInv, 'TX-RES-EXTRA', 100_000), null, 99);
+    $assert(
+        'BQ-6: extra receipt on fully paid quote sets review flag without downgrading paid status',
+        $resQuoteRepo->quotes[7]['payment_review'] === true
+            && $policyCheck->paymentStatus($resQuoteRepo->quotes[7]) === 'paid',
+    );
+    $resolvedDismiss = $resSvc->resolveReview(7, 3, 'dismiss', 99);
+    $assert(
+        'BQ-6: resolveReview(dismiss) clears payment_review without altering paid_amount',
+        $resolvedDismiss['paid_amount'] === 1_000_000
+            && $resolvedDismiss['payment_review'] === false
+            && ($resPayRepo->receipts[3]['outcome'] ?? null) === 'dismissed'
+            && ($resActivity->entries[count($resActivity->entries) - 1]['action'] ?? null) === 'booking_quote_payment_review_dismissed',
+    );
+
+    // R2B-7: accepting a 1M underpaid deposit against a 3M deposit on a 10M quote marks payment_status = deposit_paid,
+    // dueAmount = 9M, nextPurpose = balance, and checkout returns purpose = balance with 9M.
+    [$r2b7Svc, $r2b7QuoteRepo] = $fixture(['total' => 10_000_000, 'deposit_amount' => 3_000_000]);
+    $r2b7DepInv = (string) $r2b7Svc->checkout('0123456789abcdef0123456789abcdef')['transfer']['memo'];
+    $r2b7Svc->processWebhook($payload($r2b7DepInv, 'TX-R2B7-1M', 1_000_000), null, 100);
+    $r2b7Accepted = $r2b7Svc->resolveReview(7, 1, 'accept', 10);
+    $r2b7NextCheckout = $r2b7Svc->checkout('0123456789abcdef0123456789abcdef');
+    $assert(
+        'R2B-7: underpaid 1M deposit accepted -> deposit_paid, due 9M, next_purpose balance, checkout offers 9M balance',
+        $policyCheck->paymentStatus($r2b7Accepted) === 'deposit_paid'
+            && $policyCheck->dueAmount($r2b7Accepted) === 9_000_000
+            && $policyCheck->nextPurpose($r2b7Accepted) === 'balance'
+            && $r2b7NextCheckout['amount'] === 9_000_000
+            && $r2b7NextCheckout['purpose'] === 'balance',
+    );
+
+    // R2B-2: converted quote checkout caps at active order remaining due (2M coupon -> 5M not 7M) and rejects settled order with 409.
+    [$r2b2Svc, , $r2b2PayRepo, $r2b2Wpdb, , $r2b2OrderRepo] = $fixture(
+        ['total' => 10_000_000, 'deposit_amount' => 3_000_000, 'paid_amount' => 3_000_000],
+        [[
+            'id' => 501,
+            'code' => 'VIE2611240501',
+            'booking_quote_id' => 7,
+            'status' => 'confirmed',
+            'total' => 8_000_000, // 10M quote - 2M order coupon
+            'paid_amount' => 3_000_000,
+        ]],
+    );
+    $cappedCheckout = $r2b2Svc->checkout('0123456789abcdef0123456789abcdef');
+    $assert(
+        'R2B-2: converted quote with 2M order coupon offers 5M balance instead of 7M',
+        $cappedCheckout['amount'] === 5_000_000 && $cappedCheckout['purpose'] === 'balance',
+    );
+
+    // Customer pays 5M on the order -> order paid_amount reaches 8M -> quote checkout returns 409 converted_order_settled.
+    $r2b2OrderRepo->orders[0]['paid_amount'] = 8_000_000;
+    $rollbacksBeforeSettled = $r2b2Wpdb->rollbacks;
+    $intentsBeforeSettled = count($r2b2PayRepo->intents);
+    $settledError = null;
+    try {
+        $r2b2Svc->checkout('0123456789abcdef0123456789abcdef');
+    } catch (BookingQuoteException $e) {
+        $settledError = $e;
+    }
+    $assert(
+        'R2B-2: quote checkout returns 409 converted_order_settled when linked order is paid in full',
+        $settledError instanceof BookingQuoteException
+            && $settledError->httpStatus === 409
+            && $settledError->errorCode === 'converted_order_settled'
+            && str_contains($settledError->getMessage(), 'VIE2611240501')
+            && $r2b2Wpdb->rollbacks === $rollbacksBeforeSettled + 1
+            && count($r2b2PayRepo->intents) === $intentsBeforeSettled,
+    );
+
+    // Non-payable linked rows (draft / no_show) do not block or cap quote checkout.
+    [$draftLinkSvc] = $fixture(
+        ['total' => 10_000_000, 'deposit_amount' => 3_000_000, 'paid_amount' => 3_000_000],
+        [[
+            'id' => 502,
+            'code' => 'DRF-502',
+            'booking_quote_id' => 7,
+            'status' => 'draft',
+            'total' => 0,
+            'paid_amount' => 0,
+        ]],
+    );
+    $draftLinkCheckout = $draftLinkSvc->checkout('0123456789abcdef0123456789abcdef');
+    $assert(
+        'R2B-2: draft order row does not cap or block quote checkout',
+        $draftLinkCheckout['amount'] === 7_000_000 && $draftLinkCheckout['purpose'] === 'balance',
+    );
 
     echo "\n--- Booking quote payments: {$pass} passed, {$fail} failed ---\n";
     exit($fail === 0 ? 0 : 1);

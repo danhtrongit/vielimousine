@@ -185,6 +185,10 @@ final class BookingQuoteValidation
         if (trim((string) ($quote['customer_name'] ?? '')) === '') {
             self::invalid('customer_name', 'là bắt buộc khi phát hành');
         }
+        $phone = trim((string) ($quote['customer_phone'] ?? ''));
+        if ($phone === '' || !preg_match('/^[0-9+\-\s().]{7,20}$/', $phone)) {
+            self::invalid('customer_phone', 'là bắt buộc khi phát hành');
+        }
         if (trim((string) ($quote['title'] ?? '')) === '') {
             self::invalid('title', 'là bắt buộc khi phát hành');
         }
@@ -195,6 +199,20 @@ final class BookingQuoteValidation
             // draft created in the room-pricing workflow must select rooms first.
             if (($quote['status'] ?? 'draft') === 'draft' && empty($quote['published_at'])) {
                 self::invalid('items', 'phải có ít nhất một lựa chọn phòng khi phát hành');
+            }
+        } else {
+            foreach ($items as $index => $item) {
+                if (!is_array($item)) {
+                    self::invalid("items.{$index}", 'phải là một lựa chọn phòng');
+                }
+                $checkin = (string) ($item['checkin'] ?? '');
+                $checkout = (string) ($item['checkout'] ?? '');
+                if (!self::isDate($checkin) || !self::isDate($checkout) || $checkout <= $checkin) {
+                    self::invalid("items.{$index}.checkout", 'phải sau checkin');
+                }
+                if (self::nightsBetween($checkin, $checkout) > 30) {
+                    self::invalid("items.{$index}.checkout", 'số đêm lưu trú không được vượt quá 30 đêm');
+                }
             }
         }
         $lines = is_array($quote['lines'] ?? null) ? $quote['lines'] : [];
@@ -303,6 +321,9 @@ final class BookingQuoteValidation
             if ($item['checkout'] <= $item['checkin']) {
                 self::invalid("items.{$index}.checkout", 'phải sau checkin');
             }
+            if (self::nightsBetween($item['checkin'], $item['checkout']) > 30) {
+                self::invalid("items.{$index}.checkout", 'số đêm lưu trú không được vượt quá 30 đêm');
+            }
             $adults = $item['adults'] ?? null;
             if (!is_int($adults) || $adults < 1 || $adults > 20) {
                 self::invalid("items.{$index}.adults", 'phải là số nguyên từ 1 đến 20');
@@ -342,7 +363,7 @@ final class BookingQuoteValidation
         if ($url === '') {
             return null;
         }
-        if (str_starts_with($url, '/') && !str_starts_with($url, '//')) {
+        if (str_starts_with($url, '/') && !str_starts_with($url, '//') && !str_starts_with($url, '/\\')) {
             return $url;
         }
 
@@ -400,6 +421,16 @@ final class BookingQuoteValidation
         $date = \DateTimeImmutable::createFromFormat('!Y-m-d', $value);
         $errors = \DateTimeImmutable::getLastErrors();
         return $date !== false && !(is_array($errors) && ($errors['warning_count'] > 0 || $errors['error_count'] > 0));
+    }
+
+    private static function nightsBetween(string $checkin, string $checkout): int
+    {
+        $start = \DateTimeImmutable::createFromFormat('!Y-m-d', $checkin);
+        $end = \DateTimeImmutable::createFromFormat('!Y-m-d', $checkout);
+        if ($start === false || $end === false || $end <= $start) {
+            return 0;
+        }
+        return (int) $start->diff($end)->days;
     }
 
     private static function isEmail(string $value): bool

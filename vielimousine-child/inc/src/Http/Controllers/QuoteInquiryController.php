@@ -71,8 +71,15 @@ final class QuoteInquiryController
         try {
             $row = Container::get(QuoteInquiryRepository::class)->create($payload);
         } catch (\Throwable $e) {
+            $cid = function_exists('wp_generate_uuid4') ? wp_generate_uuid4() : bin2hex(random_bytes(8));
+            error_log(sprintf('[vie][cid:%s] QuoteInquiryController::create: %s', $cid, $e->getMessage()));
             return ResponseEnvelope::error([
-                ['code' => 'save_failed', 'field' => null, 'message' => $e->getMessage()],
+                [
+                    'code'    => 'save_failed',
+                    'field'   => null,
+                    'message' => 'Không thể ghi nhận yêu cầu báo giá lúc này, vui lòng thử lại.',
+                    'meta'    => ['correlation_id' => $cid],
+                ],
             ], 500);
         }
 

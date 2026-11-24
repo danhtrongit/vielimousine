@@ -12,7 +12,7 @@ final class BookingQuotePolicy
             return in_array($status, ['draft', 'revoked'], true) ? $status : 'draft';
         }
 
-        if ((int) ($quote['paid_amount'] ?? 0) <= 0) {
+        if ((int) ($quote['paid_amount'] ?? 0) <= 0 && empty($quote['payment_review'])) {
             $expiry = $this->expiryTimestamp($quote['valid_until'] ?? null);
             if ($expiry !== null && $expiry <= ($now ?? time())) {
                 return 'expired';
@@ -24,18 +24,17 @@ final class BookingQuotePolicy
 
     public function paymentStatus(array $quote): string
     {
-        if (!empty($quote['payment_review'])) {
-            return 'review_required';
-        }
-
         $total = max(0, (int) ($quote['total'] ?? 0));
         $paid  = max(0, (int) ($quote['paid_amount'] ?? 0));
         if ($total > 0 && $paid >= $total) {
             return 'paid';
         }
 
-        $deposit = max(0, (int) ($quote['deposit_amount'] ?? 0));
-        if ($paid > 0 && $deposit > 0 && $paid >= $deposit) {
+        if (!empty($quote['payment_review'])) {
+            return 'review_required';
+        }
+
+        if ($paid > 0 && $paid < $total) {
             return 'deposit_paid';
         }
 
@@ -47,32 +46,47 @@ final class BookingQuotePolicy
         return max(0, (int) ($quote['total'] ?? 0) - max(0, (int) ($quote['paid_amount'] ?? 0)));
     }
 
-    public function dueAmount(array $quote): int
+    public function dueAmount(array $quote, ?array $activeOrder = null): int
     {
         $remaining = $this->remainingAmount($quote);
         if ($remaining === 0) {
             return 0;
         }
 
-        if ((int) ($quote['paid_amount'] ?? 0) > 0) {
-            return $remaining;
+        $due = (int) ($quote['paid_amount'] ?? 0) > 0
+            ? $remaining
+            : min($remaining, max(0, (int) ($quote['deposit_amount'] ?? 0)));
+
+        if ($activeOrder !== null) {
+            $orderTotal     = max(0, (int) ($activeOrder['total'] ?? 0));
+            $orderPaid      = max(0, (int) ($activeOrder['paid_amount'] ?? 0));
+            $orderRemaining = max(0, $orderTotal - $orderPaid);
+            $due            = min($due, $orderRemaining);
         }
 
-        return min($remaining, max(0, (int) ($quote['deposit_amount'] ?? 0)));
+        return $due;
     }
 
-    public function canCheckout(array $quote, ?int $now = null): bool
+    public function canCheckout(array $quote, ?int $now = null, ?array $activeOrder = null): bool
     {
         if ((string) ($quote['status'] ?? '') !== 'published' || !empty($quote['payment_review'])) {
             return false;
         }
-        if ($this->dueAmount($quote) <= 0) {
+        if ($this->dueAmount($quote, $activeOrder) <= 0) {
             return false;
         }
         if ((int) ($quote['paid_amount'] ?? 0) > 0) {
             return true;
         }
         return $this->effectiveStatus($quote, $now) === 'published';
+    }
+
+    public function nextPurpose(array $quote, ?int $now = null, ?array $activeOrder = null): ?string
+    {
+        if (!$this->canCheckout($quote, $now, $activeOrder)) {
+            return null;
+        }
+        return (int) ($quote['paid_amount'] ?? 0) > 0 ? 'balance' : 'deposit';
     }
 
     public function expiresAt(array $quote): ?string

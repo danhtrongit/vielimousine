@@ -9,10 +9,12 @@ namespace Vie {
     final class Container
     {
         public static object $auth;
+        /** @var array<string,object> */
+        public static array $services = [];
 
         public static function get(string $class): object
         {
-            return self::$auth;
+            return self::$services[$class] ?? self::$auth;
         }
     }
 }
@@ -38,7 +40,20 @@ namespace {
         public function add_role(string $role): void { $this->roles[] = $role; }
     }
 
-    final class WP_REST_Request {}
+    final class WP_REST_Request
+    {
+        public function __construct(private array $params = [], private array $json = []) {}
+        public function get_param(string $k): mixed { return $this->params[$k] ?? null; }
+        public function get_params(): array { return $this->params; }
+        public function get_json_params(): array { return $this->json; }
+    }
+
+    final class WP_REST_Response
+    {
+        public function __construct(private mixed $data = null, private int $status = 200) {}
+        public function get_data(): mixed { return $this->data; }
+        public function get_status(): int { return $this->status; }
+    }
 
     $roles = [
         'administrator' => new FakeRole('administrator'),
@@ -86,6 +101,20 @@ namespace {
     \Vie\Container::$auth = new FakeAuth();
 
     require dirname(__DIR__, 2) . '/src/Service/Auth/AuthMiddleware.php';
+    require dirname(__DIR__, 2) . '/src/Support/CostVisibility.php';
+    require dirname(__DIR__, 2) . '/src/Support/Money.php';
+    require dirname(__DIR__, 2) . '/src/Support/QueryBuilder.php';
+    require dirname(__DIR__, 2) . '/src/Support/ResponseEnvelope.php';
+    require dirname(__DIR__, 2) . '/src/Repository/RepositoryException.php';
+    require dirname(__DIR__, 2) . '/src/Repository/AbstractRepository.php';
+    require dirname(__DIR__, 2) . '/src/Service/BookingQuote/BookingQuoteException.php';
+    require dirname(__DIR__, 2) . '/src/Service/BookingQuote/BookingQuotePolicy.php';
+    require dirname(__DIR__, 2) . '/src/Validation/Schemas/BookingQuoteValidation.php';
+    require dirname(__DIR__, 2) . '/src/Repository/BookingQuoteRepository.php';
+    require dirname(__DIR__, 2) . '/src/Service/Settings/InvoiceSettings.php';
+    require dirname(__DIR__, 2) . '/src/Service/BookingQuote/BookingQuoteService.php';
+    require dirname(__DIR__, 2) . '/src/Service/Order/OrderException.php';
+    require dirname(__DIR__, 2) . '/src/Http/Controllers/BookingQuoteController.php';
     require dirname(__DIR__, 2) . '/src/Http/RestRouter.php';
     require dirname(__DIR__, 2) . '/src/Service/Auth/RoleInstaller.php';
     require dirname(__DIR__, 2) . '/src/Frontend/PublicAssets.php';
@@ -140,6 +169,99 @@ namespace {
     $currentCaps = ['vie_view_own_booking_quotes'];
     $assert('write permission rejects view-only capability', !(($route('/booking-quotes')[1]['permission_callback'])(new WP_REST_Request())));
 
+    // BQ-6: BookingQuoteController::registerRoutes registers payment-review/resolve guarded by vie_create_booking_quotes.
+    \Vie\Http\Controllers\BookingQuoteController::registerRoutes();
+    $resolveRoute = $routes[VIE_API_NAMESPACE . '/booking-quotes/(?P<id>\\d+)/payment-review/resolve'] ?? [];
+    $same('payment-review resolve uses POST', 'POST', $resolveRoute['methods'] ?? null);
+    $same('payment-review resolve callback', [\Vie\Http\Controllers\BookingQuoteController::class, 'resolvePaymentReview'], $resolveRoute['callback'] ?? null);
+    $currentCaps = ['vie_create_booking_quotes'];
+    $assert('payment-review resolve accepts create capability', ($resolveRoute['permission_callback'])(new WP_REST_Request()));
+    $currentCaps = ['vie_view_own_booking_quotes'];
+    $assert('payment-review resolve rejects view-only capability', !(($resolveRoute['permission_callback'])(new WP_REST_Request())));
+
+    // BQ-5 / BQ-9 / BQ-4: BookingQuoteController::orderDraft preserves quote sales_user_id, strips cost/profit, and maps duplicate OrderException to 409.
+    if (!defined('ARRAY_A')) {
+        define('ARRAY_A', 'ARRAY_A');
+    }
+    if (!function_exists('get_current_user_id')) {
+        function get_current_user_id(): int { return 999; } // Admin actor
+    }
+    if (!function_exists('user_can')) {
+        function user_can(int $userId, string $cap): bool { return $userId === 999 && $cap === 'vie_view_all_booking_quotes'; }
+    }
+    if (!function_exists('wp_timezone')) {
+        function wp_timezone(): \DateTimeZone { return new \DateTimeZone('Asia/Ho_Chi_Minh'); }
+    }
+    if (!function_exists('wp_generate_uuid4')) {
+        function wp_generate_uuid4(): string { return '00000000-0000-4000-8000-000000000001'; }
+    }
+    if (!function_exists('wp_date')) {
+        function wp_date(string $format): string { return (new \DateTimeImmutable('2026-11-24 14:30:00', wp_timezone()))->format($format); }
+    }
+    $GLOBALS['wpdb'] = new class {
+        public string $prefix = 'wp_';
+        public string $last_error = '';
+        public function prepare(string $sql, mixed ...$args): string { unset($args); return $sql; }
+        public function get_row(string $sql, string $out = 'ARRAY_A'): ?array
+        {
+            unset($sql, $out);
+            return [
+                'id' => 12,
+                'public_id' => str_repeat('a', 32),
+                'code' => 'BQ-261124-TEST',
+                'sales_user_id' => 101,
+                'customer_id' => 77,
+                'status' => 'published',
+                'customer_name' => 'Sale A Customer',
+                'customer_phone' => '0901234567',
+                'customer_email' => 'cust@example.test',
+                'valid_until' => '2099-12-31 23:59:59',
+                'subtotal' => 10_000_000,
+                'discount' => 1_000_000,
+                'total' => 9_000_000,
+                'paid_amount' => 3_000_000,
+                'payment_review' => 0,
+                'lines' => '[]',
+                'items' => json_encode([
+                    ['room_id' => 10, 'booking_type' => 'room', 'checkin' => '2026-10-01', 'checkout' => '2026-10-03', 'adults' => 2, 'child_ages' => [5], 'user_rooms' => 1],
+                    ['room_id' => 11, 'booking_type' => 'combo', 'checkin' => '2026-10-02', 'checkout' => '2026-10-05', 'adults' => 3, 'child_ages' => [8], 'user_rooms' => 1],
+                ]),
+            ];
+        }
+    };
+    $realQuoteSvc = new \Vie\Service\BookingQuote\BookingQuoteService(
+        new \Vie\Repository\BookingQuoteRepository(),
+        new \Vie\Service\BookingQuote\BookingQuotePolicy(),
+        new \Vie\Service\Settings\InvoiceSettings(),
+    );
+    $fakeDraftSvc = new class {
+        public int $calls = 0;
+        public array $lastPayload = [];
+        public function save(array $payload, int $userId, ?int $salesUserId = null): array
+        {
+            $this->calls++;
+            $userId = $salesUserId ?? $userId;
+            $this->lastPayload = $payload;
+            if ($this->calls > 1) {
+                throw new \Vie\Service\Order\OrderException('Báo giá đã có đơn hàng', 409);
+            }
+            return ['id' => 55, 'sales_user_id' => $userId, 'cost_total' => 5_000_000, 'profit_total' => 4_000_000, 'total' => 9_000_000];
+        }
+    };
+    \Vie\Container::$services[\Vie\Service\BookingQuote\BookingQuoteService::class] = $realQuoteSvc;
+    \Vie\Container::$services[\Vie\Service\Order\OrderDraftService::class] = $fakeDraftSvc;
+    $currentCaps = ['vie_create_orders']; // Non-pricing user -> cost/profit stripped
+    $draftResp = \Vie\Http\Controllers\BookingQuoteController::orderDraft(new WP_REST_Request(['id' => 12]));
+    $draftBody = $draftResp->get_data();
+    $same('BQ-5: orderDraft passes quote owner sales_user_id and summed adults to OrderDraftService::save', [201, 101, 5], [
+        $draftResp->get_status(),
+        $draftBody['data']['sales_user_id'] ?? null,
+        $fakeDraftSvc->lastPayload['adults'] ?? null,
+    ]);
+    $assert('BQ-9: orderDraft strips cost_total and profit_total via CostVisibility', !isset($draftBody['data']['cost_total'], $draftBody['data']['profit_total']));
+    $dupDraftResp = \Vie\Http\Controllers\BookingQuoteController::orderDraft(new WP_REST_Request(['id' => 12]));
+    $same('BQ-4: duplicate orderDraft OrderException maps to HTTP 409', 409, $dupDraftResp->get_status());
+
     // RoleInstaller is exercised against mutable role stubs, including removal
     // of stale quote permissions from the hotel-manager role.
     \Vie\Service\Auth\RoleInstaller::install();
@@ -181,6 +303,7 @@ namespace {
     require dirname(__DIR__, 2) . '/templates/frontend/booking-quote-page.php';
     $html = (string) ob_get_clean();
     $assert('private template escapes public id', str_contains($html, 'data-public-id="&quot; onmouseover=&quot;alert(1)"') && !str_contains($html, 'data-public-id="" onmouseover="'));
+    $assert('private template adds CSP nonce to module script', str_contains($html, '<script type="module" nonce="nonce"'));
     $assert('private template has no wp head/footer hooks', !str_contains($html, 'wp_head') && !str_contains($html, 'wp_footer'));
 
     echo "\n--- Booking quote integration: {$pass} passed, {$fail} failed ---\n";

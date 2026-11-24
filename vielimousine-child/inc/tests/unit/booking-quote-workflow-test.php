@@ -59,6 +59,12 @@ final class BookingQuoteWorkflowWpdb
     public bool $failNextRead = false;
     /** @var array<int,array<string,mixed>> */
     public array $rows = [];
+    /** @var array<string,mixed> */
+    public array $lastInsertData = [];
+    /** @var array<int,string>|string|null */
+    public array|string|null $lastInsertFormat = null;
+    /** @var list<int> */
+    public array $cancelledPendingQuoteIds = [];
     /** @var null|array<int,array<string,mixed>> */
     private ?array $snapshot = null;
 
@@ -69,8 +75,10 @@ final class BookingQuoteWorkflowWpdb
 
     public function esc_like(string $value): string { return addcslashes($value, '_%\\'); }
 
-    public function insert(string $table, array $data): int|false
+    public function insert(string $table, array $data, array|string|null $format = null): int|false
     {
+        $this->lastInsertData = $data;
+        $this->lastInsertFormat = $format;
         foreach ($this->rows as $row) {
             if (($row['public_id'] ?? null) === ($data['public_id'] ?? null)
                 || ($row['code'] ?? null) === ($data['code'] ?? null)) {
@@ -157,6 +165,10 @@ final class BookingQuoteWorkflowWpdb
             $this->snapshot = null;
             return 0;
         }
+        if (str_contains($raw, 'vie_booking_quote_payment') && str_contains($raw, "SET status = 'cancelled'")) {
+            $this->cancelledPendingQuoteIds[] = (int) ($args[1] ?? 0);
+            return 1;
+        }
         if (!preg_match('/^UPDATE \S+ SET (.+) WHERE id = %d(?: AND status = %s)?$/s', trim($raw), $match)) {
             throw new RuntimeException('Unexpected write query: ' . $raw);
         }
@@ -221,30 +233,49 @@ final class BookingQuoteWorkflowWpdb
         if (str_contains($sql, 'status = %s')) {
             $status = (string) $args[$cursor++];
             $rows = array_filter($rows, static fn(array $row): bool => ($row['status'] ?? '') === $status);
-        } elseif (str_contains($sql, "status = 'published' AND paid_amount = 0")) {
+        } elseif (str_contains($sql, "status = 'published' AND paid_amount = 0 AND payment_review = 0")) {
             $now = (string) $args[$cursor++];
             $rows = array_filter($rows, static fn(array $row): bool => ($row['status'] ?? '') === 'published'
-                && (int) ($row['paid_amount'] ?? 0) === 0 && !empty($row['valid_until']) && $row['valid_until'] <= $now);
-        } elseif (str_contains($sql, "status = 'published' AND (paid_amount > 0")) {
+                && (int) ($row['paid_amount'] ?? 0) === 0
+                && (int) ($row['payment_review'] ?? 0) === 0
+                && !empty($row['valid_until'])
+                && $row['valid_until'] <= $now);
+        } elseif (str_contains($sql, "status = 'published' AND (paid_amount > 0 OR payment_review = 1")) {
             $now = (string) $args[$cursor++];
             $rows = array_filter($rows, static fn(array $row): bool => ($row['status'] ?? '') === 'published'
-                && ((int) ($row['paid_amount'] ?? 0) > 0 || empty($row['valid_until']) || $row['valid_until'] > $now));
+                && ((int) ($row['paid_amount'] ?? 0) > 0
+                    || (int) ($row['payment_review'] ?? 0) === 1
+                    || empty($row['valid_until'])
+                    || $row['valid_until'] > $now));
+        }
+        if (str_contains($sql, '(payment_review = %d)')) {
+            $reviewVal = (int) $args[$cursor++];
+            $rows = array_filter($rows, static fn(array $row): bool => (!empty($row['payment_review']) ? 1 : 0) === $reviewVal);
+        }
+        if (str_contains($sql, '(customer_id = %d)')) {
+            $custId = (int) $args[$cursor++];
+            $rows = array_filter($rows, static fn(array $row): bool => (int) ($row['customer_id'] ?? 0) === $custId);
         }
         return $rows;
     }
 }
 
 require __DIR__ . '/../../src/Support/QueryBuilder.php';
+require __DIR__ . '/../../src/Support/Money.php';
 require __DIR__ . '/../../src/Repository/RepositoryException.php';
 require __DIR__ . '/../../src/Repository/AbstractRepository.php';
+require __DIR__ . '/../../src/Repository/CustomerRepository.php';
 require __DIR__ . '/../../src/Service/BookingQuote/BookingQuoteException.php';
 require __DIR__ . '/../../src/Validation/Schemas/BookingQuoteValidation.php';
 require __DIR__ . '/../../src/Repository/BookingQuoteRepository.php';
+require __DIR__ . '/../../src/Repository/BookingQuotePaymentRepository.php';
 require __DIR__ . '/../../src/Service/BookingQuote/BookingQuotePolicy.php';
 require __DIR__ . '/../../src/Service/Settings/InvoiceSettings.php';
 require __DIR__ . '/../../src/Service/BookingQuote/BookingQuoteService.php';
 
+use Vie\Repository\BookingQuotePaymentRepository;
 use Vie\Repository\BookingQuoteRepository;
+use Vie\Repository\CustomerRepository;
 use Vie\Repository\RepositoryException;
 use Vie\Service\BookingQuote\BookingQuoteException;
 use Vie\Service\BookingQuote\BookingQuotePolicy;
@@ -253,7 +284,18 @@ use Vie\Service\Settings\InvoiceSettings;
 
 $wpdb = new BookingQuoteWorkflowWpdb();
 $repository = new BookingQuoteRepository();
-$service = new BookingQuoteService($repository, new BookingQuotePolicy(), new InvoiceSettings());
+$paymentRepository = new BookingQuotePaymentRepository();
+$service = new BookingQuoteService(
+    $repository,
+    new BookingQuotePolicy(),
+    new InvoiceSettings(),
+    null,
+    null,
+    null,
+    null,
+    null,
+    $paymentRepository,
+);
 $passed = 0;
 $failed = 0;
 $assert = static function (string $name, bool $condition, string $detail = '') use (&$passed, &$failed): void {
@@ -292,6 +334,22 @@ $payload = static fn(string $customer): array => [
 
 // Real create -> publish -> public read workflow, followed by immutable update protection.
 $draftA = $service->createDraft($payload('Owner A'), 101);
+$paymentReviewColIdx = array_search('payment_review', array_keys($wpdb->lastInsertData), true);
+$assert(
+    'BQ-2: repository create normalizes payment_review to int 0 with %d format',
+    ($wpdb->lastInsertData['payment_review'] ?? null) === 0
+        && is_int($wpdb->lastInsertData['payment_review'])
+        && is_array($wpdb->lastInsertFormat)
+        && ($wpdb->lastInsertFormat[$paymentReviewColIdx] ?? null) === '%d'
+);
+$repoDirect = $repository->create(array_merge($wpdb->lastInsertData, [
+    'public_id' => str_repeat('e', 32),
+    'code' => 'BQ-DIRECT-BOOL',
+    'payment_review' => false,
+    'lines' => [['label' => 'Direct', 'quantity' => 1, 'unit' => 'gói', 'unit_price' => 100_000, 'line_total' => 100_000]],
+]));
+$same('BQ-2: direct repository create with boolean false stores int 0', 0, $wpdb->lastInsertData['payment_review'] ?? null);
+unset($wpdb->rows[$repoDirect['id']]);
 $same('created quote is a draft owned by A', ['draft', 101], [$draftA['status'], $draftA['sales_user_id']]);
 $same('create computes financial fields', [2_000_000, 1_900_000, 570_000], [$draftA['subtotal'], $draftA['total'], $draftA['deposit_amount']]);
 $throws('legacy manual draft cannot be published without room items', 'validation_error', static fn() => $service->publish($draftA['id'], 101));
@@ -355,6 +413,7 @@ $same('expired public quote is projected without state mutation', ['expired', fa
 // Duplicate through a view-all operator must be a clean new aggregate.
 $repository->updateFinancialStateChecked($publishedA['id'], ['paid_amount' => 570_000, 'payment_review' => true]);
 $GLOBALS['quote_workflow_caps'][202][] = 'vie_view_all_booking_quotes';
+$throws('BQ-10: revoking a deposit-paid/review quote is blocked with 409', 'quote_has_payments', static fn() => $service->revoke($publishedA['id'], 202));
 $copy = $service->duplicate($publishedA['id'], 202);
 $source = $repository->find($publishedA['id']);
 $assert('duplicate gets a new aggregate id/token/code', $copy['id'] !== $source['id']
@@ -368,8 +427,86 @@ $throws('duplicated legacy manual draft still requires room items', 'validation_
 $wpdb->rows[$copy['id']]['status'] = 'published';
 $wpdb->rows[$copy['id']]['brand'] = json_encode($GLOBALS['quote_workflow_options']['vie_invoice_settings']);
 $wpdb->rows[$copy['id']]['published_at'] = '2026-09-22 10:00:00';
+$wpdb->cancelledPendingQuoteIds = [];
 $service->revoke($copy['id'], 202);
+$same('BQ-10: revoking unpaid quote cancels pending payment intents', [$copy['id']], $wpdb->cancelledPendingQuoteIds);
 $throws('revoked quote is no longer public', 'not_found', static fn() => $service->getPublic($copy['public_id']));
+
+// BQ-3: unpaid quote with payment_review=1 past valid_until stays in published filter, plus payment_review/customer_id filters.
+$reviewExpiredDraft = $service->createDraft($payload('Review Expired Guest'), 101);
+$wpdb->rows[$reviewExpiredDraft['id']]['status'] = 'published';
+$wpdb->rows[$reviewExpiredDraft['id']]['valid_until'] = '2020-01-01 00:00:00';
+$wpdb->rows[$reviewExpiredDraft['id']]['paid_amount'] = 0;
+$wpdb->rows[$reviewExpiredDraft['id']]['payment_review'] = 1;
+$wpdb->rows[$reviewExpiredDraft['id']]['customer_id'] = 42;
+$GLOBALS['quote_workflow_user'] = 202;
+$publishedIds = array_column($service->list(['status' => 'published', 'per_page' => 100])['data'], 'id');
+$expiredIds = array_column($service->list(['status' => 'expired', 'per_page' => 100])['data'], 'id');
+$assert('BQ-3: past-deadline quote with payment_review=1 stays in published filter', in_array($reviewExpiredDraft['id'], $publishedIds, true));
+$assert('BQ-3: past-deadline quote with payment_review=1 is excluded from expired filter', !in_array($reviewExpiredDraft['id'], $expiredIds, true));
+$reviewFiltered = $service->list(['payment_review' => '1', 'per_page' => 100]);
+$assert('BQ-3: payment_review filter returns review quotes', in_array($reviewExpiredDraft['id'], array_column($reviewFiltered['data'], 'id'), true) && ($reviewFiltered['filters_applied']['payment_review'] ?? null) === true);
+$customerFiltered = $service->list(['customer_id' => 42, 'per_page' => 100]);
+$same('BQ-3: customer_id filter returns matching customer quotes', [$reviewExpiredDraft['id']], array_column($customerFiltered['data'], 'id'));
+
+// BQ-11: duplicate with deleted/missing customer drops customer_id while keeping snapshot contact strings,
+// and updateDraft without changing customer_id keeps edited contact fields.
+$wpdb->rows[$reviewExpiredDraft['id']]['customer_name'] = 'Khách Đã Xóa';
+$wpdb->rows[$reviewExpiredDraft['id']]['customer_phone'] = '0911223344';
+$dupDeletedCustomer = $service->duplicate($reviewExpiredDraft['id'], 202);
+$same('BQ-11: duplicate with missing customer drops customer_id and keeps contact snapshot', [null, 'Khách Đã Xóa', '0911223344'], [
+    $dupDeletedCustomer['customer_id'] ?? null,
+    $dupDeletedCustomer['customer_name'],
+    $dupDeletedCustomer['customer_phone'],
+]);
+$wpdb->rows[$dupDeletedCustomer['id']]['customer_id'] = 999; // deleted customer on existing draft
+$editedContact = $service->updateDraft($dupDeletedCustomer['id'], ['customer_name' => 'Tên Sửa Tay'], 202);
+$same('BQ-11: updateDraft without customer_id change preserves manual contact edit', 'Tên Sửa Tay', $editedContact['customer_name']);
+
+// BQ-4 & BQ-5: orderDraftPayload rejects draft/expired/revoked and aggregates multi-item quote with discount, paid amount, customer_id, sales_user_id.
+$throws('BQ-5: draft quote cannot create order draft', 'invalid_quote_state', static fn() => $service->orderDraftPayload($draftForDenials['id'], 101));
+$throws('BQ-5: revoked quote cannot create order draft', 'invalid_quote_state', static fn() => $service->orderDraftPayload($copy['id'], 202));
+$unpaidExpired = $service->createDraft($payload('Unpaid Expired'), 101);
+$wpdb->rows[$unpaidExpired['id']]['status'] = 'published';
+$wpdb->rows[$unpaidExpired['id']]['valid_until'] = '2020-01-01 00:00:00';
+$wpdb->rows[$unpaidExpired['id']]['items'] = json_encode([['room_id' => 10, 'booking_type' => 'room', 'checkin' => '2026-10-01', 'checkout' => '2026-10-03', 'adults' => 2, 'child_ages' => [], 'user_rooms' => 1]]);
+$throws('BQ-5: expired unpaid quote cannot create order draft', 'invalid_quote_state', static fn() => $service->orderDraftPayload($unpaidExpired['id'], 101));
+
+$multiQuote = $service->createDraft($payload('Multi Room Sale A'), 101);
+$wpdb->rows[$multiQuote['id']]['status'] = 'published';
+$wpdb->rows[$multiQuote['id']]['valid_until'] = '2099-12-31 23:59:59';
+$wpdb->rows[$multiQuote['id']]['customer_id'] = 77;
+$wpdb->rows[$multiQuote['id']]['subtotal'] = 10_000_000;
+$wpdb->rows[$multiQuote['id']]['discount'] = 1_000_000;
+$wpdb->rows[$multiQuote['id']]['total'] = 9_000_000;
+$wpdb->rows[$multiQuote['id']]['paid_amount'] = 3_000_000;
+$wpdb->rows[$multiQuote['id']]['items'] = json_encode([
+    ['room_id' => 10, 'booking_type' => 'combo', 'checkin' => '2026-10-02', 'checkout' => '2026-10-04', 'adults' => 2, 'child_ages' => [4], 'user_rooms' => 1],
+    ['room_id' => 11, 'booking_type' => 'room', 'checkin' => '2026-10-01', 'checkout' => '2026-10-05', 'adults' => 3, 'child_ages' => [7, 10], 'user_rooms' => 1],
+]);
+$draftPayload = $service->orderDraftPayload($multiQuote['id'], 202); // Admin 202 converting Sale A (101)'s quote
+$same('BQ-4/BQ-5: orderDraftPayload preserves booking_quote_id, sales_user_id, customer_id, manual_discount, paid_amount', [
+    $multiQuote['id'], 101, 77, 1_000_000, 9_000_000, 3_000_000,
+], [
+    $draftPayload['booking_quote_id'],
+    $draftPayload['sales_user_id'],
+    $draftPayload['customer_id'],
+    $draftPayload['manual_discount'],
+    $draftPayload['total'],
+    $draftPayload['quote_paid_amount'],
+]);
+$same('BQ-5: orderDraftPayload aggregates adults, children, child_ages, min checkin, max checkout, nights across all items', [
+    5, 3, [4, 7, 10], '2026-10-01', '2026-10-05', 4, 2,
+], [
+    $draftPayload['adults'],
+    $draftPayload['children'],
+    $draftPayload['child_ages'],
+    $draftPayload['checkin'],
+    $draftPayload['checkout'],
+    $draftPayload['nights'],
+    count($draftPayload['items']),
+]);
+$assert('BQ-4: orderDraftPayload records paid amount in customer note and wizard payload', str_contains($draftPayload['customer_note'], '3.000.000 ₫') && ($draftPayload['draft_payload']['wizard']['manual_discount'] ?? null) === 1_000_000 && ($draftPayload['draft_payload']['wizard']['customer']['customer_id'] ?? null) === 77);
 
 echo "\n--- Booking quote workflow: {$passed} passed, {$failed} failed ---\n";
 exit($failed === 0 ? 0 : 1);

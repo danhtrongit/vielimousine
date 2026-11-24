@@ -56,6 +56,11 @@ namespace {
         return json_encode($value, $flags | JSON_UNESCAPED_UNICODE);
     }
 
+    function user_can(int $userId, string $cap): bool
+    {
+        return $userId === 9 && in_array($cap, ['vie_create_booking_quotes', 'vie_view_own_booking_quotes'], true);
+    }
+
     /** Captures the production dbDelta DDL without executing MySQL syntax. */
     class wpdb
     {
@@ -437,6 +442,28 @@ namespace {
     $history = $paymentRepo->history(1);
     $balanceEntry = array_values(array_filter($history, static fn(array $intent): bool => $intent['purpose'] === 'balance'))[0];
     $assert('extra authentic receipt is retained as review without extra credit', $extra === ['accepted' => true, 'reason' => 'review_required'] && $quote['paid_amount'] === 1000000 && $quote['payment_review'] === true && count($balanceEntry['receipts']) === 2);
+
+    $extraReceiptId = (int) array_values(array_filter($balanceEntry['receipts'], static fn(array $r): bool => $r['outcome'] === 'review'))[0]['id'];
+    $afterDismiss = $service->resolveReview(1, $extraReceiptId, 'dismiss', 9);
+    $assert('SQLite storage resolveReview(dismiss) clears payment_review and marks receipt dismissed', $afterDismiss['paid_amount'] === 1000000 && $afterDismiss['payment_review'] === false && !$paymentRepo->hasUnresolvedReviews(1));
+
+    // SQLite storage resolveReview(accept) + cancelPendingForQuote
+    [$acceptSvc, $acceptQuoteRepo, $acceptPayRepo] = $fixture();
+    $pendInv = $acceptSvc->checkout('0123456789abcdef0123456789abcdef')['transfer']['memo'];
+    $cancelledCount = $acceptPayRepo->cancelPendingForQuote(1);
+    $assert('SQLite storage cancelPendingForQuote marks pending intent cancelled', $cancelledCount === 1 && $acceptPayRepo->findByInvoice($pendInv)['status'] === 'cancelled');
+    $freshInv = $acceptSvc->checkout('0123456789abcdef0123456789abcdef')['transfer']['memo'];
+    $acceptSvc->processWebhook([
+        'id' => 'SQLITE-TX-SHORT',
+        'code' => '',
+        'content' => 'Chuyen khoan ' . strtolower($freshInv),
+        'transferType' => 'in',
+        'transferAmount' => 250000,
+        'accountNumber' => '012345678901',
+    ], null, 102);
+    $shortReceiptId = (int) $acceptPayRepo->findReceiptByTransaction('SQLITE-TX-SHORT')['id'];
+    $acceptedQuote = $acceptSvc->resolveReview(1, $shortReceiptId, 'accept', 9);
+    $assert('SQLite storage resolveReview(accept) updates receipt/intent and sums accepted amount', $acceptedQuote['paid_amount'] === 250000 && $acceptedQuote['payment_review'] === false && $acceptPayRepo->findByInvoice($freshInv)['status'] === 'paid');
 
     // Receipt insert failure must leave both intent and quote unchanged.
     [$service, $quoteRepo, $paymentRepo, $wpdb] = $fixture();
