@@ -26,10 +26,10 @@ final class UserValidation
     public static function updateRules(): array
     {
         return [
-            'email'        => 'nullable|email',
-            'display_name' => 'nullable|string|max:255',
-            'role'         => 'nullable|string|in:' . implode(',', self::ALLOWED_ROLES),
-            'password'     => 'nullable|string|min:8|max:255',
+            'email'        => 'email',
+            'display_name' => 'string|max:255',
+            'role'         => 'string|in:' . implode(',', self::ALLOWED_ROLES),
+            'password'     => 'string|min:8|max:255',
         ];
     }
 }

@@ -3,6 +3,7 @@ declare(strict_types=1);
 
 namespace Vie\Service\Auth;
 
+use Vie\Container;
 use Vie\Repository\ActivityLogRepository;
 use Vie\Repository\TokenRepository;
 use Vie\Service\HookRegistry;
@@ -10,11 +11,113 @@ use Vie\Service\Settings\AuthSettings;
 
 final class TokenService
 {
+    private static bool $hooksRegistered = false;
+
     public function __construct(
         private readonly TokenRepository $tokenRepo,
         private readonly AuthSettings $settings,
         private readonly ActivityLogRepository $activityRepo,
     ) {
+        self::registerHooks();
+    }
+
+    /**
+     * Register WordPress user-lifecycle hooks that invalidate active refresh tokens
+     * on password reset, profile password update, role change, and user deletion.
+     */
+    public static function registerHooks(bool $force = false): void
+    {
+        if (!function_exists('add_action')) {
+            return;
+        }
+        if (
+            !$force
+            && self::$hooksRegistered
+            && (!function_exists('has_action') || has_action('password_reset', [self::class, 'onPasswordReset']) !== false)
+        ) {
+            return;
+        }
+
+        add_action('password_reset', [self::class, 'onPasswordReset'], 10, 1);
+        add_action('after_password_reset', [self::class, 'onPasswordReset'], 10, 1);
+        add_action('wp_set_password', [self::class, 'onWpSetPassword'], 10, 2);
+        add_action('profile_update', [self::class, 'onProfileUpdate'], 10, 3);
+        add_action('set_user_role', [self::class, 'onSetUserRole'], 10, 3);
+        add_action('delete_user', [self::class, 'onDeleteUser'], 10, 1);
+
+        self::$hooksRegistered = true;
+    }
+
+    public static function onPasswordReset(mixed $user): void
+    {
+        $userId = self::extractUserId($user);
+        if ($userId > 0) {
+            Container::get(self::class)->revokeAllForUser($userId, 'password_reset');
+        }
+    }
+
+    public static function onWpSetPassword(string $password, int $userId): void
+    {
+        if ($userId > 0) {
+            Container::get(self::class)->revokeAllForUser($userId, 'password_changed');
+        }
+    }
+
+    public static function onProfileUpdate(int $userId, mixed $oldUserData = null, mixed $userdata = null): void
+    {
+        if ($userId <= 0) {
+            return;
+        }
+
+        $oldPass = is_object($oldUserData) && isset($oldUserData->user_pass)
+            ? (string) $oldUserData->user_pass
+            : null;
+
+        $passwordChanged = false;
+        if ($oldPass !== null) {
+            $current = function_exists('get_userdata') ? get_userdata($userId) : false;
+            if (is_object($current) && isset($current->user_pass) && (string) $current->user_pass !== $oldPass) {
+                $passwordChanged = true;
+            } elseif (
+                is_array($userdata)
+                && array_key_exists('user_pass', $userdata)
+                && (string) $userdata['user_pass'] !== ''
+                && (string) $userdata['user_pass'] !== $oldPass
+            ) {
+                $passwordChanged = true;
+            }
+        } elseif (is_array($userdata) && !empty($userdata['user_pass'])) {
+            $passwordChanged = true;
+        }
+
+        if ($passwordChanged) {
+            Container::get(self::class)->revokeAllForUser($userId, 'password_changed');
+        }
+    }
+
+    public static function onSetUserRole(int $userId, string $role = '', mixed $oldRoles = null): void
+    {
+        if ($userId > 0) {
+            Container::get(self::class)->revokeAllForUser($userId, 'role_changed');
+        }
+    }
+
+    public static function onDeleteUser(int $userId): void
+    {
+        if ($userId > 0) {
+            Container::get(self::class)->revokeAllForUser($userId, 'user_deleted');
+        }
+    }
+
+    private static function extractUserId(mixed $user): int
+    {
+        if (is_int($user)) {
+            return $user;
+        }
+        if (is_object($user) && isset($user->ID)) {
+            return (int) $user->ID;
+        }
+        return 0;
     }
 
     public function issueRefresh(int $userId, ?string $ip, ?string $ua, ?string $family = null): array
@@ -97,13 +200,23 @@ final class TokenService
         }
     }
 
-    public function revokeAllForUser(int $userId): int
+    public function revokeAllForUser(int $userId, string $reason = 'security'): int
     {
+        if ($userId <= 0) {
+            return 0;
+        }
         $active = $this->tokenRepo->listActiveByUser($userId);
         $count  = 0;
         foreach ($active as $row) {
             $this->tokenRepo->revoke((int) $row['id']);
+            do_action(HookRegistry::TOKEN_REVOKED, $userId, (string) ($row['family'] ?? ''), $reason);
             $count++;
+        }
+        if ($count > 0) {
+            $this->logActivity('tokens_revoked_all', $userId, [
+                'reason'        => $reason,
+                'revoked_count' => $count,
+            ], null, null);
         }
         return $count;
     }

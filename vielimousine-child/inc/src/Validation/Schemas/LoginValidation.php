@@ -10,7 +10,7 @@ final class LoginValidation
         return [
             'username' => 'required|string|max:100',
             'password' => 'required|string|min:1|max:255',
-            'remember' => 'nullable|bool',
+            'remember' => 'bool',
         ];
     }
 }

@@ -111,9 +111,9 @@ abstract class AbstractRepository
         $insert['created_at'] = current_time('mysql');
         $insert['updated_at'] = current_time('mysql');
 
-        $wpdb->insert($this->table(), $insert);
+        $inserted = $wpdb->insert($this->table(), $insert);
 
-        if ($wpdb->insert_id === 0) {
+        if ($inserted === false || (int) $wpdb->insert_id === 0) {
             throw new RepositoryException("Insert failed: {$wpdb->last_error}");
         }
 
@@ -133,7 +133,10 @@ abstract class AbstractRepository
         $update['updated_at'] = current_time('mysql');
 
         global $wpdb;
-        $wpdb->update($this->table(), $update, ['id' => $id]);
+        $result = $wpdb->update($this->table(), $update, ['id' => $id]);
+        if ($result === false) {
+            throw new RepositoryException("Update failed: {$wpdb->last_error}");
+        }
 
         return $this->findOrFail($id);
     }

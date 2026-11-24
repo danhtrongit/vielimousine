@@ -63,8 +63,9 @@ final class Validator
         $expanded = $this->expandWildcardRules($this->rules, $this->data);
 
         foreach ($expanded as $field => $ruleString) {
-            $rules = explode('|', $ruleString);
-            $value = $this->getNestedValue($this->data, $field);
+            $rules  = explode('|', $ruleString);
+            $exists = $this->hasNestedKey($this->data, $field);
+            $value  = $this->getNestedValue($this->data, $field);
 
             $isNullable = in_array('nullable', $rules, true);
             $isRequired = in_array('required', $rules, true);
@@ -75,6 +76,9 @@ final class Validator
             }
 
             if ($isNullable && ($value === null || $value === '')) {
+                if ($exists) {
+                    $this->setNestedValue($this->validated, $field, null);
+                }
                 continue;
             }
 
@@ -361,6 +365,19 @@ final class Validator
             }
         }
         return false;
+    }
+
+    private function hasNestedKey(array $data, string $key): bool
+    {
+        $keys   = explode('.', $key);
+        $cursor = $data;
+        foreach ($keys as $k) {
+            if (!is_array($cursor) || !array_key_exists($k, $cursor)) {
+                return false;
+            }
+            $cursor = $cursor[$k];
+        }
+        return true;
     }
 
     private function getNestedValue(array $data, string $key): mixed

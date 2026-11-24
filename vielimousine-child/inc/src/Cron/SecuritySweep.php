@@ -14,8 +14,9 @@ final class SecuritySweep
         global $wpdb;
         $table = $wpdb->prefix . 'vie_activity_log';
 
+        $now       = time();
         $window    = (int) apply_filters('vie_security_sweep_window_seconds', self::WINDOW_SECONDS);
-        $since     = gmdate('Y-m-d H:i:s', time() - $window);
+        $since     = wp_date('Y-m-d H:i:s', $now - $window);
         $threshold = (int) apply_filters('vie_security_sweep_threshold', self::THRESHOLD);
 
         $rows = $wpdb->get_results(
@@ -34,15 +35,20 @@ final class SecuritySweep
             ARRAY_A
         );
 
-        $now      = time();
         $existing = get_option(self::OPTION_BLOCKED_IPS, []);
         $blocked  = is_array($existing) ? $existing : [];
+        $ttl      = defined('DAY_IN_SECONDS') ? (int) DAY_IN_SECONDS : 86400;
 
         if (is_array($rows)) {
             foreach ($rows as $row) {
                 $ip = (string) ($row['ip'] ?? '');
-                if ($ip === '') continue;
-                $blocked[$ip] = $now + DAY_IN_SECONDS;
+                if ($ip === '') {
+                    continue;
+                }
+                $existingExp = isset($blocked[$ip]) && is_numeric($blocked[$ip]) ? (int) $blocked[$ip] : 0;
+                if ($existingExp <= $now) {
+                    $blocked[$ip] = $now + $ttl;
+                }
             }
         }
 

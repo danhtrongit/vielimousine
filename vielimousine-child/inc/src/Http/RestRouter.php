@@ -309,7 +309,7 @@ final class RestRouter
         register_rest_route(VIE_API_NAMESPACE, '/reports/orders-export', [
             'methods'             => 'GET',
             'callback'            => [ReportsController::class, 'ordersDetailedExport'],
-            'permission_callback' => AuthMiddleware::requireCap('vie_view_reports'),
+            'permission_callback' => AuthMiddleware::requireCap('vie_view_all_orders'),
         ]);
 
         // Phase 11: settings
@@ -383,6 +383,11 @@ final class RestRouter
                 'permission_callback' => $write,
             ]);
         }
+        register_rest_route(VIE_API_NAMESPACE, '/booking-quotes/(?P<id>\\d+)/payment-review/resolve', [
+            'methods'             => 'POST',
+            'callback'            => [BookingQuoteController::class, 'resolvePaymentReview'],
+            'permission_callback' => $write,
+        ]);
         register_rest_route(VIE_API_NAMESPACE, '/booking-quotes/(?P<id>\\d+)/order-draft', [
             'methods' => 'POST',
             'callback' => [BookingQuoteController::class, 'orderDraft'],
@@ -438,7 +443,7 @@ final class RestRouter
             ],
             [
                 'methods'             => 'POST',
-                'callback'            => [$controller, 'store'],
+                'callback'            => self::guardRepositoryErrors([$controller, 'store']),
                 'permission_callback' => AuthMiddleware::requireCap($manageCap),
             ],
         ]);
@@ -451,15 +456,55 @@ final class RestRouter
             ],
             [
                 'methods'             => 'PUT,PATCH',
-                'callback'            => [$controller, 'update'],
+                'callback'            => self::guardRepositoryErrors([$controller, 'update']),
                 'permission_callback' => AuthMiddleware::requireCap($manageCap),
             ],
             [
                 'methods'             => 'DELETE',
-                'callback'            => [$controller, 'destroy'],
+                'callback'            => self::guardRepositoryErrors([$controller, 'destroy']),
                 'permission_callback' => AuthMiddleware::requireCap($manageCap),
             ],
         ]);
+    }
+
+    /**
+     * Chuyển RepositoryException (vd trùng UNIQUE KEY trên phone/code/slug hoặc lỗi SQL)
+     * thành JSON ResponseEnvelope thay vì để lọt uncaught exception / lộ raw SQL error.
+     */
+    private static function guardRepositoryErrors(callable $callback): \Closure
+    {
+        return static function (\WP_REST_Request $request) use ($callback) {
+            try {
+                return $callback($request);
+            } catch (\Vie\Repository\RepositoryException $e) {
+                $msg = $e->getMessage();
+                if (stripos($msg, 'Duplicate entry') !== false) {
+                    $field = null;
+                    if (preg_match("/for key '(?:[^']*\\.)?([^']+)'/i", $msg, $m)) {
+                        $key = strtolower($m[1]);
+                        foreach (['phone', 'code', 'slug', 'email'] as $col) {
+                            if (str_contains($key, $col)) {
+                                $field = $col;
+                                break;
+                            }
+                        }
+                    }
+                    return \Vie\Support\ResponseEnvelope::error([
+                        ['code' => 'duplicate_entry', 'field' => $field, 'message' => 'Dữ liệu bị trùng lặp với bản ghi đã tồn tại'],
+                    ], 409);
+                }
+                $cid = function_exists('wp_generate_uuid4') ? wp_generate_uuid4() : bin2hex(random_bytes(8));
+                error_log(sprintf('[vie][cid:%s] RepositoryException: %s', $cid, $msg));
+                return \Vie\Support\ResponseEnvelope::error([
+                    [
+                        'code'    => 'database_error',
+                        'field'   => null,
+                        'message' => 'Không thể lưu dữ liệu, vui lòng thử lại',
+                        'meta'    => ['correlation_id' => $cid],
+                    ],
+                ], 500);
+            }
+        };
     }
 
     private static function readAndCreateWithCaps(string $resource, string $controller, string $manageCap, string $viewCap): void

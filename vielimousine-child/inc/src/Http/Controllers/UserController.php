@@ -6,6 +6,7 @@ namespace Vie\Http\Controllers;
 use Vie\Container;
 use Vie\Repository\ActivityLogRepository;
 use Vie\Service\Auth\RoleInstaller;
+use Vie\Service\Auth\TokenService;
 use Vie\Support\ResponseEnvelope;
 use Vie\Support\Validator;
 use Vie\Validation\Schemas\UserValidation;
@@ -174,6 +175,13 @@ final class UserController
             ], 422);
         }
 
+        if (isset($clean['password']) || isset($clean['role'])) {
+            Container::get(TokenService::class)->revokeAllForUser(
+                $id,
+                isset($clean['password']) ? 'password_changed' : 'role_changed'
+            );
+        }
+
         $row = self::transform(get_userdata($id));
 
         Container::get(ActivityLogRepository::class)->create([
@@ -221,6 +229,8 @@ final class UserController
                 ['code' => 'delete_failed', 'field' => null, 'message' => 'Không thể xóa người dùng'],
             ], 500);
         }
+
+        Container::get(TokenService::class)->revokeAllForUser($id, 'user_deleted');
 
         Container::get(ActivityLogRepository::class)->create([
             'actor_user_id' => (int) get_current_user_id(),

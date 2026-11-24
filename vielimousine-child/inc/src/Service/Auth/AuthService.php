@@ -16,15 +16,18 @@ final class AuthService
         private readonly AuthSettings $settings,
         private readonly ActivityLogRepository $activityRepo,
     ) {
+        TokenService::registerHooks();
     }
 
     public function login(LoginRequest $req): array
     {
         $user = $this->authenticateUser($req->username, $req->password);
-        if ($user === null) {
-            $this->logActivity('login_failed', 0, [
-                'username' => $req->username,
-            ], $req->ip, $req->userAgent);
+        if ($user === null || !$this->isAuthorizedStaff($user)) {
+            $after = ['username' => $req->username];
+            if ($user !== null) {
+                $after['reason'] = 'insufficient_role';
+            }
+            $this->logActivity('login_failed', $user !== null ? (int) $user->ID : 0, $after, $req->ip, $req->userAgent);
             throw new InvalidCredentialsException();
         }
 
@@ -40,7 +43,12 @@ final class AuthService
         $rotation = $this->tokenService->rotateRefresh($rawRefresh, $ip, $ua);
         $user     = get_user_by('id', $rotation['user_id']);
         if (!$user) {
+            $this->tokenService->revokeAllForUser((int) $rotation['user_id'], 'user_deleted');
             throw new InvalidTokenException('user_deleted');
+        }
+        if (!$this->isAuthorizedStaff($user)) {
+            $this->tokenService->revokeAllForUser((int) $user->ID, 'insufficient_role');
+            throw new InvalidTokenException('insufficient_role');
         }
         return $this->buildTokens($user, $rotation['new']);
     }
@@ -56,6 +64,9 @@ final class AuthService
         $user = get_user_by('id', $userId);
         if (!$user) {
             throw new InvalidTokenException('user_deleted');
+        }
+        if (!$this->isAuthorizedStaff($user)) {
+            throw new InvalidTokenException('insufficient_role');
         }
         return $this->userPayload($user);
     }
@@ -100,6 +111,17 @@ final class AuthService
             'caps'           => $this->extractCaps($user),
             'managed_hotels' => is_array($managedHotels) ? array_map('intval', $managedHotels) : [],
         ];
+    }
+
+    private function isAuthorizedStaff(\WP_User $user): bool
+    {
+        if ($this->extractCaps($user) !== []) {
+            return true;
+        }
+        if (in_array('administrator', (array) $user->roles, true)) {
+            return true;
+        }
+        return !empty($user->allcaps['administrator']);
     }
 
     private function extractCaps(\WP_User $user): array

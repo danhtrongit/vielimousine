@@ -3,8 +3,19 @@ declare(strict_types=1);
 
 namespace Vie\Service\Auth;
 
+/**
+ * Installs and migrates WordPress roles and capabilities for Vie Limousine.
+ *
+ * IMPORTANT: Bump {@see self::VERSION} whenever {@see self::ALL_CAPS},
+ * {@see self::ROLE_HOTEL_MANAGER_CAPS}, role capability grants, or
+ * {@see self::OBSOLETE_ROLES}/{@see self::OBSOLETE_CAPS} change so existing
+ * sites re-run {@see self::install()}.
+ */
 final class RoleInstaller
 {
+    public const VERSION        = '1.0.0';
+    public const OPTION_VERSION = 'vie_roles_version';
+
     public const ROLE_SALES         = 'vie_sales';
     public const ROLE_HOTEL_MANAGER = 'vie_hotel_manager';
 
@@ -55,8 +66,32 @@ final class RoleInstaller
         'vie_view_all_booking_quotes',
     ];
 
-    public static function install(): void
+    /**
+     * Gate role installation behind {@see self::OPTION_VERSION} on normal requests.
+     *
+     * Note: WordPress `after_switch_theme` passes `$old_name` (string) as the first
+     * argument when hooked directly to `[RoleInstaller::class, 'install']`, so `$force`
+     * accepts `mixed` under `strict_types=1` and treats `after_switch_theme` (or explicit
+     * `true`) as a forced re-install.
+     */
+    public static function install(mixed $force = false): void
     {
+        if (class_exists(TokenService::class)) {
+            TokenService::registerHooks();
+        }
+
+        $isForced = ($force === true)
+            || (is_string($force) && $force !== '')
+            || (function_exists('doing_action') && doing_action('after_switch_theme'));
+
+        if (
+            !$isForced
+            && function_exists('get_option')
+            && get_option(self::OPTION_VERSION, '') === self::VERSION
+        ) {
+            return;
+        }
+
         $admin = get_role('administrator');
         if ($admin !== null) {
             foreach (self::ALL_CAPS as $cap) {
@@ -113,6 +148,10 @@ final class RoleInstaller
         }
 
         self::migrateObsoleteRoles();
+
+        if (function_exists('update_option')) {
+            update_option(self::OPTION_VERSION, self::VERSION, true);
+        }
     }
 
     private static function ensureRole(string $slug, string $name, array $caps): void
