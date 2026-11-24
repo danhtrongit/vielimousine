@@ -55,18 +55,23 @@ final class HotelController
             unset($clean['default_ticket_price'], $clean['ticket_free_children_count'], $clean['ticket_free_children_max_age']);
         }
 
+        $sync = Container::get(HotelSyncService::class);
+
         // Auto-create WP post nếu SPA không truyền post_id
         if (empty($clean['post_id'])) {
-            $sync = Container::get(HotelSyncService::class);
+            $isActive = array_key_exists('is_active', $clean) ? (bool) $clean['is_active'] : true;
             $clean['post_id'] = $sync->createPost(
                 (string) ($clean['name'] ?? ''),
                 isset($clean['slug']) ? (string) $clean['slug'] : null,
                 isset($clean['description']) ? (string) $clean['description'] : null,
+                $isActive,
             );
         }
 
         $repo  = Container::get(HotelRepository::class);
         $hotel = $repo->create($clean);
+
+        $sync->pushToPost($hotel);
 
         return ResponseEnvelope::success($hotel, [], 201);
     }

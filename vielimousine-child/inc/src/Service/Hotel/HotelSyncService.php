@@ -23,15 +23,30 @@ final class HotelSyncService
     }
 
     /**
+     * Chạy callback trong phạm vi chặn vòng lặp sync (`self::$syncing = true`).
+     * Dùng khi xóa/trash WP post để hook `save_post_hotel` không đồng bộ ngược.
+     */
+    public function runWithoutSync(callable $callback): mixed
+    {
+        $prev = self::$syncing;
+        self::$syncing = true;
+        try {
+            return $callback();
+        } finally {
+            self::$syncing = $prev;
+        }
+    }
+
+    /**
      * Tạo WP post mới khi SPA POST /hotels không có post_id.
      */
-    public function createPost(string $name, ?string $slug, ?string $description): int
+    public function createPost(string $name, ?string $slug, ?string $description, bool $isActive = true): int
     {
         self::$syncing = true;
         try {
             $postId = wp_insert_post([
                 'post_type'    => 'hotel',
-                'post_status'  => 'publish',
+                'post_status'  => $isActive ? 'publish' : 'draft',
                 'post_title'   => $name,
                 'post_name'    => $slug !== null && $slug !== '' ? $slug : sanitize_title($name),
                 'post_content' => $description ?? '',
@@ -81,8 +96,12 @@ final class HotelSyncService
             if (array_key_exists('address', $hotel)) {
                 update_post_meta($postId, 'hotel_address', (string) ($hotel['address'] ?? ''));
             }
-            if (!empty($hotel['thumbnail_id'])) {
-                update_post_meta($postId, '_thumbnail_id', (int) $hotel['thumbnail_id']);
+            if (array_key_exists('thumbnail_id', $hotel)) {
+                if (!empty($hotel['thumbnail_id']) && (int) $hotel['thumbnail_id'] > 0) {
+                    update_post_meta($postId, '_thumbnail_id', (int) $hotel['thumbnail_id']);
+                } else {
+                    delete_post_thumbnail($postId);
+                }
             }
         } finally {
             self::$syncing = false;
@@ -121,9 +140,7 @@ final class HotelSyncService
             ];
 
             $thumb = (int) get_post_meta($postId, '_thumbnail_id', true);
-            if ($thumb > 0) {
-                $data['thumbnail_id'] = $thumb;
-            }
+            $data['thumbnail_id'] = $thumb > 0 ? $thumb : null;
 
             if ($existing === null) {
                 $this->hotelRepo->create($data);

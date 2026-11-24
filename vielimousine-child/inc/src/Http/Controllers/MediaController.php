@@ -46,10 +46,34 @@ final class MediaController
 
         try {
             $id = Container::get(MediaService::class)->upload($files['file']);
-        } catch (\Throwable $e) {
+        } catch (\RuntimeException $e) {
+            $msg = $e->getMessage();
+            if (self::isSafeUploadMessage($msg)) {
+                return ResponseEnvelope::error([
+                    ['code' => 'upload_failed', 'field' => 'file', 'message' => $msg],
+                ], 422);
+            }
+            $cid = function_exists('wp_generate_uuid4') ? wp_generate_uuid4() : bin2hex(random_bytes(8));
+            error_log(sprintf('[vie][cid:%s] MediaController::store: %s', $cid, $msg));
             return ResponseEnvelope::error([
-                ['code' => 'upload_failed', 'field' => null, 'message' => $e->getMessage()],
+                [
+                    'code'    => 'upload_failed',
+                    'field'   => null,
+                    'message' => 'Không thể tải tệp lên, vui lòng thử lại.',
+                    'meta'    => ['correlation_id' => $cid],
+                ],
             ], 422);
+        } catch (\Throwable $e) {
+            $cid = function_exists('wp_generate_uuid4') ? wp_generate_uuid4() : bin2hex(random_bytes(8));
+            error_log(sprintf('[vie][cid:%s] MediaController::store: %s', $cid, $e->getMessage()));
+            return ResponseEnvelope::error([
+                [
+                    'code'    => 'upload_failed',
+                    'field'   => null,
+                    'message' => 'Không thể tải tệp lên, vui lòng thử lại.',
+                    'meta'    => ['correlation_id' => $cid],
+                ],
+            ], 500);
         }
 
         return ResponseEnvelope::success(MediaTransformer::one(get_post($id)), [], 201);
@@ -84,12 +108,51 @@ final class MediaController
 
         try {
             Container::get(MediaService::class)->delete($id);
-        } catch (\Throwable $e) {
+        } catch (\RuntimeException $e) {
+            $msg = $e->getMessage();
+            if (str_starts_with($msg, 'Ảnh đang được dùng trong:')) {
+                return ResponseEnvelope::error([
+                    ['code' => 'in_use', 'field' => null, 'message' => $msg],
+                ], 409);
+            }
+            $cid = function_exists('wp_generate_uuid4') ? wp_generate_uuid4() : bin2hex(random_bytes(8));
+            error_log(sprintf('[vie][cid:%s] MediaController::destroy: %s', $cid, $msg));
             return ResponseEnvelope::error([
-                ['code' => 'in_use', 'field' => null, 'message' => $e->getMessage()],
-            ], 409);
+                [
+                    'code'    => 'delete_failed',
+                    'field'   => null,
+                    'message' => 'Không thể xóa tệp media, vui lòng thử lại.',
+                    'meta'    => ['correlation_id' => $cid],
+                ],
+            ], 500);
+        } catch (\Throwable $e) {
+            $cid = function_exists('wp_generate_uuid4') ? wp_generate_uuid4() : bin2hex(random_bytes(8));
+            error_log(sprintf('[vie][cid:%s] MediaController::destroy: %s', $cid, $e->getMessage()));
+            return ResponseEnvelope::error([
+                [
+                    'code'    => 'delete_failed',
+                    'field'   => null,
+                    'message' => 'Không thể xóa tệp media, vui lòng thử lại.',
+                    'meta'    => ['correlation_id' => $cid],
+                ],
+            ], 500);
         }
 
         return new \WP_REST_Response(null, 204);
+    }
+
+    private static function isSafeUploadMessage(string $msg): bool
+    {
+        foreach ([
+            'File rỗng hoặc không hợp lệ.',
+            'File quá lớn (tối đa 10 MB).',
+            'Không thể đọc file upload.',
+            'Định dạng không cho phép (chỉ jpg/png/webp/gif).',
+        ] as $allowed) {
+            if ($msg === $allowed) {
+                return true;
+            }
+        }
+        return false;
     }
 }

@@ -20,6 +20,7 @@ final class HotelDeleteService
     public function __construct(
         private readonly HotelRepository $hotelRepo,
         private readonly ActivityLogRepository $activityRepo,
+        private readonly ?HotelSyncService $syncService = null,
     ) {
     }
 
@@ -105,6 +106,22 @@ final class HotelDeleteService
         } catch (\Throwable $e) {
             $wpdb->query('ROLLBACK');
             throw $e;
+        }
+
+        $postId = (int) ($hotel['post_id'] ?? 0);
+        if ($postId > 0 && function_exists('wp_trash_post')) {
+            $sync    = $this->syncService ?? new HotelSyncService($this->hotelRepo);
+            $trashed = $sync->runWithoutSync(static fn() => wp_trash_post($postId));
+            if ($trashed) {
+                $this->activityRepo->create([
+                    'actor_user_id' => $actorUserId,
+                    'entity_type'   => 'hotel',
+                    'entity_id'     => $hotelId,
+                    'action'        => 'trash_wp_post',
+                    'before_json'   => ['post_id' => $postId],
+                    'after_json'    => ['post_id' => $postId, 'post_status' => 'trash'],
+                ]);
+            }
         }
     }
 

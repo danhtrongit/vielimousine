@@ -5,6 +5,8 @@ namespace Vie\Http\Controllers;
 
 use Vie\Container;
 use Vie\Repository\RoomRepository;
+use Vie\Service\Hotel\RoomDeleteService;
+use Vie\Service\Hotel\RoomInUseException;
 use Vie\Support\ResponseEnvelope;
 use Vie\Support\Validator;
 use Vie\Validation\Schemas\RoomValidation;
@@ -105,7 +107,14 @@ final class RoomController
             return ResponseEnvelope::notFound('Room');
         }
 
-        $repo->delete($id);
+        try {
+            Container::get(RoomDeleteService::class)
+                ->delete($id, (int) get_current_user_id());
+        } catch (RoomInUseException $e) {
+            return ResponseEnvelope::error([
+                ['code' => 'room_in_use', 'field' => null, 'message' => $e->getMessage()],
+            ], 409);
+        }
 
         return new \WP_REST_Response(null, 204);
     }

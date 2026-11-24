@@ -17,7 +17,7 @@ final class RoomValidation
             'base_price'            => 'required|float|min:0',
             'extra_adult_price'     => 'required|float|min:0',
             'free_children_count'   => 'required|int|min:0',
-            'free_children_max_age' => 'nullable|int|min:0',
+            'free_children_max_age' => 'int|min:0',
             'area'                  => 'nullable|int|min:0',
             'bed_type'              => 'nullable|string|max:50',
             'bed_count'             => 'nullable|int|min:0',
@@ -26,24 +26,24 @@ final class RoomValidation
             'amenities'             => 'nullable|array',
             'thumbnail_id'          => 'nullable|int',
             'gallery'               => 'nullable|array',
-            'is_active'             => 'nullable|bool',
-            'sort_order'            => 'nullable|int|min:0',
+            'is_active'             => 'bool',
+            'sort_order'            => 'int|min:0',
         ];
     }
 
     public static function updateRules(int $id): array
     {
         return [
-            'hotel_id'              => 'nullable|int|exists:vie_hotel,id',
-            'name'                  => 'nullable|string|max:255',
+            'hotel_id'              => 'int|exists:vie_hotel,id',
+            'name'                  => 'string|min:1|max:255',
             'description'           => 'nullable|string',
-            'included_adults'       => 'nullable|int|min:1',
-            'max_adults'            => 'nullable|int|min:1',
-            'max_children'          => 'nullable|int|min:0',
-            'base_price'            => 'nullable|float|min:0',
-            'extra_adult_price'     => 'nullable|float|min:0',
-            'free_children_count'   => 'nullable|int|min:0',
-            'free_children_max_age' => 'nullable|int|min:0',
+            'included_adults'       => 'int|min:1',
+            'max_adults'            => 'int|min:1',
+            'max_children'          => 'int|min:0',
+            'base_price'            => 'float|min:0',
+            'extra_adult_price'     => 'float|min:0',
+            'free_children_count'   => 'int|min:0',
+            'free_children_max_age' => 'int|min:0',
             'area'                  => 'nullable|int|min:0',
             'bed_type'              => 'nullable|string|max:50',
             'bed_count'             => 'nullable|int|min:0',
@@ -52,8 +52,8 @@ final class RoomValidation
             'amenities'             => 'nullable|array',
             'thumbnail_id'          => 'nullable|int',
             'gallery'               => 'nullable|array',
-            'is_active'             => 'nullable|bool',
-            'sort_order'            => 'nullable|int|min:0',
+            'is_active'             => 'bool',
+            'sort_order'            => 'int|min:0',
         ];
     }
 }
