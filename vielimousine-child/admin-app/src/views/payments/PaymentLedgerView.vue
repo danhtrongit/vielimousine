@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { onMounted, ref } from 'vue';
+import { useRoute } from 'vue-router';
 import Column from 'primevue/column';
 import Button from 'primevue/button';
 import Tag from 'primevue/tag';
@@ -10,16 +11,18 @@ import { useUIStore } from '@/stores/ui.store';
 import { useNotify } from '@/composables/useNotify';
 import { useCsvExport } from '@/composables/useCsvExport';
 import { paymentsApi } from '@/api/payments.api';
-import { formatVND, formatDateTime } from '@/composables/useFormat';
+import { formatVND, formatDateTime, ymdLocal } from '@/composables/useFormat';
 import { labelPaymentMethod, labelGateway } from '@/stores/lookup.store';
+import { fetchAllPaginated } from '@/views/reports/reportHelpers';
 
+const route = useRoute();
 const ui = useUIStore();
 const notify = useNotify();
 const csv = useCsvExport();
 const exporting = ref(false);
 
 const filterSchema: FilterDef[] = [
-  { key: 'order_id', label: 'Mã đơn', type: 'string' },
+  { key: 'order_id', label: 'ID đơn (số)', type: 'string' },
   { key: 'type', label: 'Loại', type: 'enum', options: [
     { label: 'Đặt cọc', value: 'deposit' },
     { label: 'Thanh toán', value: 'payment' },
@@ -62,18 +65,24 @@ function typeLabel(type: string): string {
 async function exportAll() {
   exporting.value = true;
   try {
-    const resp = await paymentsApi.list({ per_page: 5000 });
-    const rows = resp.data.map((p) => [
-      formatDateTime(p.created_at),
-      p.order_id,
-      typeLabel(p.type),
-      labelPaymentMethod(p.method),
-      labelGateway(p.gateway),
-      p.transaction_id ?? '',
-      p.amount,
-      p.note ?? '',
-    ]);
-    const today = new Date().toISOString().slice(0, 10);
+    const queryParams: Record<string, unknown> = { sort: 'created_at', order: 'desc', ...route.query };
+    delete queryParams.page;
+    delete queryParams.per_page;
+    const allPayments = await fetchAllPaginated(paymentsApi.list, queryParams, 1000);
+    const rows = allPayments.map((p) => {
+      const signedAmount = (p.type === 'refund' || p.type === 'void') ? -Math.abs(p.amount) : p.amount;
+      return [
+        formatDateTime(p.created_at),
+        p.order_id,
+        typeLabel(p.type),
+        labelPaymentMethod(p.method),
+        labelGateway(p.gateway),
+        p.transaction_id ?? '',
+        signedAmount,
+        p.note ?? '',
+      ];
+    });
+    const today = ymdLocal(new Date());
     csv.downloadCsv(
       `vie-payments-${today}.csv`,
       ['Thời gian', 'Order ID', 'Loại', 'Phương thức', 'Cổng', 'Mã giao dịch', 'Số tiền', 'Ghi chú'],

@@ -1,11 +1,18 @@
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { flushPromises, mount } from '@vue/test-utils';
 
+const routeState = vi.hoisted(() => ({ name: 'booking-quotes-new', params: {} as Record<string, string> }));
+const authState = vi.hoisted(() => ({ canMutate: true }));
 const mocks = vi.hoisted(() => ({
   get: vi.fn(),
   create: vi.fn(),
   update: vi.fn(),
   publish: vi.fn(),
+  resolvePaymentReview: vi.fn(),
+  confirmRequire: vi.fn(),
+  success: vi.fn(),
+  warn: vi.fn(),
+  apiError: vi.fn(),
   replace: vi.fn(),
   push: vi.fn(),
   copy: vi.fn(),
@@ -13,22 +20,23 @@ const mocks = vi.hoisted(() => ({
 }));
 
 vi.mock('vue-router', () => ({
-  useRoute: () => ({ name: 'booking-quotes-new', params: {} }),
+  useRoute: () => ({ name: routeState.name, params: routeState.params }),
   useRouter: () => ({ replace: mocks.replace, push: mocks.push }),
 }));
-vi.mock('primevue/useconfirm', () => ({ useConfirm: () => ({ require: vi.fn() }) }));
+vi.mock('primevue/useconfirm', () => ({ useConfirm: () => ({ require: mocks.confirmRequire }) }));
 vi.mock('@/api/bookingQuotes.api', () => ({
   bookingQuotesApi: {
     get: mocks.get, create: mocks.create, update: mocks.update, publish: mocks.publish,
-    duplicate: vi.fn(), revoke: vi.fn(),
+    resolvePaymentReview: mocks.resolvePaymentReview,
+    duplicate: vi.fn(), revoke: vi.fn(), orderDraft: vi.fn(),
   },
 }));
 vi.mock('@/api/quote.api', () => ({ quoteApi: { quote: mocks.quote } }));
 vi.mock('@/composables/useNotify', () => ({
-  useNotify: () => ({ success: vi.fn(), warn: vi.fn(), apiError: vi.fn() }),
+  useNotify: () => ({ success: mocks.success, warn: mocks.warn, apiError: mocks.apiError }),
 }));
 vi.mock('@/stores/ui.store', () => ({ useUIStore: () => ({ setBreadcrumb: vi.fn() }) }));
-vi.mock('@/stores/auth.store', () => ({ useAuthStore: () => ({ can: () => true }) }));
+vi.mock('@/stores/auth.store', () => ({ useAuthStore: () => ({ can: () => authState.canMutate }) }));
 vi.mock('@/stores/lookup.store', () => ({ useLookupStore: () => ({ rooms: [], roomById: () => undefined, hotelById: () => undefined, ensureLoaded: vi.fn() }) }));
 
 import BookingQuoteDetailView from './BookingQuoteDetailView.vue';
@@ -79,15 +87,22 @@ const draft = {
   items: [],
 } as const;
 
-async function mountView() {
+async function mountView(customButtonStub = false) {
   const wrapper = mount(BookingQuoteDetailView, {
     global: {
       directives: { tooltip: () => undefined },
       stubs: {
         PageHeader: { template: '<header><slot /></header>' },
-        Button: true, InputText: true, InputNumber: true, Textarea: true,
+        Button: customButtonStub
+          ? { props: ['label', 'disabled', 'loading'], emits: ['click'], template: '<button type="button" :disabled="disabled" :data-loading="loading" @click="$emit(\'click\')">{{ label }}</button>' }
+          : true,
+        InputText: true, InputNumber: true, Textarea: true,
         DatePicker: true, Select: true, Chips: true, Tag: true, Message: { template: '<div><slot /></div>' },
-        ProgressSpinner: true, DataTable: true, Column: true, BookingQuotePreview: true,
+        ProgressSpinner: true, DataTable: true, Column: true,
+        BookingQuotePreview: {
+          props: ['model', 'quote', 'amounts', 'lines'],
+          template: '<div class="preview-stub">{{ amounts?.subtotal }}|{{ lines?.[0]?.line_total }}</div>',
+        },
       },
     },
   });
@@ -98,6 +113,9 @@ async function mountView() {
 describe('BookingQuoteDetailView', () => {
   beforeEach(() => {
     vi.clearAllMocks();
+    routeState.name = 'booking-quotes-new';
+    routeState.params = {};
+    authState.canMutate = true;
     Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText: mocks.copy } });
     mocks.create.mockResolvedValue({ data: { ...draft } });
     mocks.update.mockResolvedValue({ data: { ...draft } });
@@ -178,5 +196,201 @@ describe('BookingQuoteDetailView', () => {
     resolveSecond({ data: { subtotal: 200, total: 200, messages: [], requires_quote: false } });
     await Promise.all([first, second]);
     expect(vm.pricing.subtotal).toBe(200);
+  });
+
+  it('passes live pricing subtotal and preview lines to BookingQuotePreview on unsaved quote', async () => {
+    const wrapper = await mountView();
+    const vm = wrapper.vm as any;
+    mocks.quote.mockResolvedValueOnce({
+      data: {
+        num_rooms: 1, nights: 2, effective_adults: 2, effective_children: 0, extra_adult_beds: 0,
+        seat_count: 0, billable_seats: 0, free_child_seats: 0, nightly: [], child_assessments: [],
+        room_subtotal: 5_000_000, extra_adult_subtotal: 0, child_surcharge_total: 0,
+        ticket_subtotal: 0, subtotal: 5_000_000, discount: 0, total: 5_000_000,
+        requires_quote: false, messages: [], unavailable_date: null,
+      },
+    });
+    vm.selection = { room_id: 9, booking_type: 'room', checkin: '2026-09-25', checkout: '2026-09-27', adults: 2, child_ages: [], user_rooms: 1 };
+    await vm.runQuote();
+    vm.viewMode = 'preview';
+    await flushPromises();
+    expect(wrapper.find('.preview-stub').text()).toBe('5000000|5000000');
+  });
+
+  it('renders warning banner and review action buttons only when user can mutate, and resolves accept with confirm + loading + refresh', async () => {
+    routeState.name = 'booking-quotes-detail';
+    routeState.params = { id: '7' };
+    const reviewReceipt = {
+      id: 501,
+      intent_id: 21,
+      invoice: 'VQ123',
+      transaction_id: 'TX-REVIEW-1',
+      received_amount: 600_000,
+      order_amount: 500_000,
+      currency: 'VND',
+      outcome: 'review' as const,
+      reason: 'amount_mismatch',
+      paid_at: '2026-09-22 11:00:00',
+      created_at: '2026-09-22 11:00:00',
+    };
+    const publishedWithReview = {
+      ...draft,
+      status: 'published' as const,
+      effective_status: 'published' as const,
+      payment_status: 'review_required' as const,
+      payment_review: false,
+      payments: [
+        {
+          id: 21,
+          invoice: 'VQ123',
+          purpose: 'deposit' as const,
+          expected_amount: 500_000,
+          received_amount: 600_000,
+          currency: 'VND' as const,
+          status: 'review' as const,
+          transaction_id: 'TX-REVIEW-1',
+          paid_at: '2026-09-22 11:00:00',
+          created_at: '2026-09-22 10:55:00',
+          receipts: [reviewReceipt],
+        },
+      ],
+    };
+    mocks.get.mockResolvedValueOnce({ data: publishedWithReview });
+
+    const wrapper = await mountView(true);
+    expect(wrapper.find('.review-warning').exists()).toBe(true);
+    expect(wrapper.text()).toContain('Cần đối soát thanh toán');
+    const acceptBtn = wrapper.findAll('button').find((b) => b.text() === 'Chấp nhận');
+    const dismissBtn = wrapper.findAll('button').find((b) => b.text() === 'Bỏ qua');
+    expect(acceptBtn?.exists()).toBe(true);
+    expect(dismissBtn?.exists()).toBe(true);
+
+    let resolveApi!: (value: unknown) => void;
+    mocks.resolvePaymentReview.mockImplementationOnce(() => new Promise((resolve) => { resolveApi = resolve; }));
+
+    await acceptBtn!.trigger('click');
+    expect(mocks.confirmRequire).toHaveBeenCalledOnce();
+    const confirmOpts = mocks.confirmRequire.mock.calls[0][0];
+    confirmOpts.accept();
+    await flushPromises();
+
+    expect(mocks.resolvePaymentReview).toHaveBeenCalledWith(7, { receipt_id: 501, action: 'accept' });
+    expect(acceptBtn!.attributes('data-loading')).toBe('true');
+
+    resolveApi({
+      data: {
+        ...publishedWithReview,
+        payment_status: 'deposit_paid',
+        payment_review: false,
+        paid_amount: 600_000,
+        remaining_amount: 1_400_000,
+        payments: [
+          {
+            ...publishedWithReview.payments[0],
+            status: 'paid',
+            receipts: [{ ...reviewReceipt, outcome: 'accepted' }],
+          },
+        ],
+      },
+    });
+    await flushPromises();
+
+    expect(wrapper.find('.review-warning').exists()).toBe(false);
+    expect(wrapper.find('.review-receipts').exists()).toBe(false);
+    expect(mocks.success).toHaveBeenCalledWith('Đã chấp nhận khoản thanh toán');
+
+    // Read-only user cannot see accept/dismiss buttons
+    authState.canMutate = false;
+    mocks.get.mockResolvedValueOnce({ data: { ...publishedWithReview, payment_review: true } });
+    const roWrapper = await mountView(true);
+    expect(roWrapper.find('.review-warning').exists()).toBe(true);
+    expect(roWrapper.findAll('button').some((b) => b.text() === 'Chấp nhận' || b.text() === 'Bỏ qua')).toBe(false);
+  });
+
+  it('supports dismiss action and displays error toast when resolvePaymentReview fails', async () => {
+    routeState.name = 'booking-quotes-detail';
+    routeState.params = { id: '7' };
+    const reviewReceipt = {
+      id: 502,
+      intent_id: 22,
+      invoice: 'VQ124',
+      transaction_id: 'TX-REVIEW-2',
+      received_amount: 300_000,
+      order_amount: 600_000,
+      currency: 'VND',
+      outcome: 'review' as const,
+      reason: 'amount_mismatch',
+      paid_at: '2026-09-22 12:00:00',
+      created_at: '2026-09-22 12:00:00',
+    };
+    const quoteData = {
+      ...draft,
+      status: 'published' as const,
+      effective_status: 'published' as const,
+      payment_status: 'review_required' as const,
+      payment_review: true,
+      payments: [
+        {
+          id: 22,
+          invoice: 'VQ124',
+          purpose: 'deposit' as const,
+          expected_amount: 600_000,
+          received_amount: 300_000,
+          currency: 'VND' as const,
+          status: 'review' as const,
+          transaction_id: 'TX-REVIEW-2',
+          paid_at: '2026-09-22 12:00:00',
+          created_at: '2026-09-22 11:55:00',
+          receipts: [reviewReceipt],
+        },
+      ],
+    };
+    mocks.get.mockResolvedValueOnce({ data: quoteData });
+
+    const wrapper = await mountView(true);
+    const dismissBtn = wrapper.findAll('button').find((b) => b.text() === 'Bỏ qua')!;
+
+    mocks.resolvePaymentReview.mockRejectedValueOnce(new Error('Network error'));
+    await dismissBtn.trigger('click');
+    mocks.confirmRequire.mock.calls[0][0].accept();
+    await flushPromises();
+
+    expect(mocks.resolvePaymentReview).toHaveBeenCalledWith(7, { receipt_id: 502, action: 'dismiss' });
+    expect(mocks.apiError).toHaveBeenCalled();
+    expect(dismissBtn.attributes('data-loading')).toBe('false');
+    expect(wrapper.find('.review-warning').exists()).toBe(true);
+  });
+
+  it('clears stale server lines and blocks publish when selection changes and repricing fails (R2A-5)', async () => {
+    routeState.name = 'booking-quotes-detail';
+    routeState.params = { id: '7' };
+    const savedItem = { room_id: 9, booking_type: 'room' as const, checkin: '2026-09-25', checkout: '2026-09-27', adults: 2, child_ages: [], user_rooms: 0 };
+    mocks.get.mockResolvedValueOnce({
+      data: {
+        ...draft,
+        subtotal: 3_000_000,
+        total: 3_000_000,
+        items: [savedItem],
+        lines: [{ label: 'Room A', quantity: 1, unit: 'gói', unit_price: 3_000_000, line_total: 3_000_000 }],
+      },
+    });
+
+    const wrapper = await mountView();
+    const vm = wrapper.vm as any;
+    expect(vm.amounts.subtotal).toBe(3_000_000);
+
+    // Unchanged selection keeps saved lines publishable
+    expect(vm.validate(true)).toBe(true);
+
+    // Switch room and fail quote -> clears stale form.lines and blocks publish
+    mocks.quote.mockRejectedValueOnce(new Error('Quote error'));
+    vm.selection = { ...savedItem, room_id: 10 };
+    await vm.runQuote();
+
+    expect(vm.pricing).toBeNull();
+    expect(vm.form.lines).toEqual([]);
+    expect(vm.amounts.subtotal).toBe(0);
+    expect(vm.previewLines).toEqual([]);
+    expect(vm.validate(true)).toBe(false);
   });
 });

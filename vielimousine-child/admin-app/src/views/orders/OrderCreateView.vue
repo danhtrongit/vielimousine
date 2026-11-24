@@ -14,13 +14,16 @@ import Message from 'primevue/message';
 import ProgressSpinner from 'primevue/progressspinner';
 import PageHeader from '@/components/PageHeader.vue';
 import { useUIStore } from '@/stores/ui.store';
-import { useLookupStore, ORDER_SOURCES } from '@/stores/lookup.store';
+import { useLookupStore, ORDER_SOURCES, labelSource } from '@/stores/lookup.store';
 import { useNotify } from '@/composables/useNotify';
 import { formatVND, formatDate, ymdLocal } from '@/composables/useFormat';
 import { quoteApi, couponsApi, type PriceBreakdown } from '@/api/quote.api';
 import { ordersApi } from '@/api/orders.api';
 import { customersApi } from '@/api/customers.api';
+import type { AxiosError } from 'axios';
 import type { CustomerListItem } from '@/types/customer';
+import type { ApiError } from '@/types/envelope';
+import type { OrderCreatePayload, OrderDraftPayload, OrderWizardItem } from '@/types/order';
 
 const router = useRouter();
 const route = useRoute();
@@ -42,44 +45,46 @@ const steps = [
   { label: 'Xác nhận' },
 ];
 
-type OrderWizardItem = {
-  room_id: number | null;
-  booking_type: 'room' | 'combo';
-  checkin: string;
-  checkout: string;
-  adults: number;
-  child_ages: number[];
-  user_rooms: number;
-};
+function createDefaultWizard() {
+  return {
+    customer: { id: null as number | null, phone: '', name: '', email: '' },
+    item: {
+      room_id: null as number | null,
+      booking_type: 'room' as 'room' | 'combo',
+      checkin: '',
+      checkout: '',
+      adults: 2,
+      child_ages: [] as number[],
+      user_rooms: 0,
+    },
+    // A quote may contain more than one room selection. The first item is
+    // editable in this wizard; the remaining selections are preserved and
+    // submitted together when the draft originated from a quote.
+    items: [] as OrderWizardItem[],
+    couponCode: '',
+    source: 'admin',
+    customerNote: '',
+    booking_quote_id: null as number | null,
+    manual_discount: 0,
+    quote_paid_amount: 0,
+    sales_user_id: null as number | null,
+  };
+}
 
-const wizard = ref({
-  customer: { phone: '', name: '', email: '' },
-  item: {
-    room_id: null as number | null,
-    booking_type: 'room' as 'room' | 'combo',
-    checkin: '',
-    checkout: '',
-    adults: 2,
-    child_ages: [] as number[],
-    user_rooms: 0,
-  },
-  // A quote may contain more than one room selection. The first item is
-  // editable in this wizard; the remaining selections are preserved and
-  // submitted together when the draft originated from a quote.
-  items: [] as OrderWizardItem[],
-  couponCode: '',
-  source: 'admin',
-  customerNote: '',
-});
+const wizard = ref(createDefaultWizard());
 
 const quote = ref<PriceBreakdown | null>(null);
+const quotes = ref<PriceBreakdown[]>([]);
 const couponDiscount = ref(0);
 const couponValid = ref<boolean | null>(null);
 const couponMessages = ref<string[]>([]);
 const submitting = ref(false);
 const quoting = ref(false);
+let quoteSeq = 0;
 const draftId = ref<number | null>(null);
+const loadedDraftPayload = ref<Record<string, unknown> | null>(null);
 const savingDraft = ref(false);
+const duplicateQuoteError = ref<{ message: string; existingOrderId: number | null } | null>(null);
 const idempotencyKey = ref(generateUuid());
 
 // UUID v4 thủ công — crypto.randomUUID() chỉ work trong secure context (HTTPS/localhost),
@@ -117,6 +122,7 @@ watch(customerSearch, (val) => {
 });
 
 function pickCustomer(c: CustomerListItem) {
+  wizard.value.customer.id = c.id;
   wizard.value.customer.phone = c.phone;
   wizard.value.customer.name = c.name;
   wizard.value.customer.email = c.email ?? '';
@@ -132,35 +138,88 @@ const roomOptions = computed(() =>
   }))
 );
 
+const activeItems = computed<OrderWizardItem[]>(() =>
+  wizard.value.items.length > 1
+    ? [wizard.value.item, ...wizard.value.items.slice(1)]
+    : [wizard.value.item],
+);
+
+const combinedSubtotal = computed(() =>
+  quotes.value.length > 0
+    ? quotes.value.reduce((sum, q) => sum + (q.subtotal ?? 0), 0)
+    : (quote.value?.subtotal ?? 0),
+);
+
+const anyRequiresQuote = computed(() =>
+  quotes.value.length > 0
+    ? quotes.value.some((q) => q.requires_quote)
+    : (quote.value?.requires_quote ?? false),
+);
+
+function normalizeChildAges(ages: Array<number | string>): number[] {
+  return (ages ?? [])
+    .map((v) => Number(v))
+    .filter((n) => Number.isInteger(n) && n >= 0 && n <= 17);
+}
+
+function onChildAgesChange() {
+  wizard.value.item.child_ages = normalizeChildAges(wizard.value.item.child_ages);
+  runQuote();
+}
+
+function parseLocalDate(v: string | Date | null | undefined): Date | null {
+  if (!v) return null;
+  if (v instanceof Date) return v;
+  const d = /^\d{4}-\d{2}-\d{2}$/.test(v) ? new Date(`${v}T00:00:00`) : new Date(v);
+  return Number.isNaN(d.getTime()) ? null : d;
+}
+
 async function runQuote() {
+  const seq = ++quoteSeq;
+  quote.value = null;
+  quotes.value = [];
   const it = wizard.value.item;
   if (!it.room_id || !it.checkin || !it.checkout) {
-    quote.value = null;
+    quoting.value = false;
     return;
   }
+  const itemsToQuote = wizard.value.items.length > 1
+    ? [it, ...wizard.value.items.slice(1)]
+    : [it];
   quoting.value = true;
   try {
-    const resp = await quoteApi.quote({
-      room_id: it.room_id,
-      checkin: toDateStr(it.checkin),
-      checkout: toDateStr(it.checkout),
-      adults: it.adults,
-      child_ages: it.child_ages,
-      user_rooms: it.user_rooms,
-      booking_type: it.booking_type,
-    });
-    quote.value = resp.data;
+    const responses = await Promise.all(
+      itemsToQuote.map((item) =>
+        quoteApi.quote({
+          room_id: item.room_id!,
+          checkin: toDateStr(item.checkin),
+          checkout: toDateStr(item.checkout),
+          adults: item.adults,
+          child_ages: normalizeChildAges(item.child_ages),
+          user_rooms: item.user_rooms,
+          booking_type: item.booking_type,
+        }),
+      ),
+    );
+    if (seq !== quoteSeq) return;
+    const results = responses.map((r) => r.data);
+    quotes.value = results;
+    quote.value = results[0] ?? null;
     if (wizard.value.items.length > 0) {
       wizard.value.items = [wizard.value.item, ...wizard.value.items.slice(1)];
     }
-    if (resp.data.requires_quote) {
-      notify.warn('Liên hệ báo giá', resp.data.messages?.join(', ') ?? '');
+    const warnMsgs = results.filter((r) => r.requires_quote).flatMap((r) => r.messages ?? []);
+    if (warnMsgs.length > 0) {
+      notify.warn('Liên hệ báo giá', warnMsgs.join(', '));
     }
   } catch (e) {
-    quote.value = null;
-    notify.apiError(e, 'Không tính được giá');
+    if (seq === quoteSeq) {
+      quote.value = null;
+      quotes.value = [];
+      notify.apiError(e, 'Không tính được giá');
+    }
   } finally {
-    quoting.value = false;
+    if (seq === quoteSeq) quoting.value = false;
   }
 }
 
@@ -169,15 +228,32 @@ function toDateStr(v: string | Date): string {
   return v;
 }
 
+// Reset coupon validation whenever the code, customer email, or quote changes (flush sync so sequential await runQuote -> validateCoupon works).
+watch(
+  [() => wizard.value.couponCode, () => wizard.value.customer.email, quote],
+  () => {
+    couponValid.value = null;
+    couponDiscount.value = 0;
+    couponMessages.value = [];
+  },
+  { flush: 'sync' },
+);
+
+const couponRequiresEmailHint = computed(
+  () => couponValid.value === false && couponMessages.value.some((m) => m.toLowerCase().includes('email')),
+);
+
 // --- Step 3: Coupon validate ---
 async function validateCoupon() {
   if (!wizard.value.couponCode.trim() || !quote.value) return;
   try {
+    const email = wizard.value.customer.email.trim();
     const resp = await couponsApi.validate({
       code: wizard.value.couponCode.trim(),
-      order_subtotal: quote.value.subtotal,
+      order_subtotal: combinedSubtotal.value,
       room_id: wizard.value.item.room_id ?? undefined,
       booking_type: wizard.value.item.booking_type,
+      user_email: email || undefined,
     });
     couponValid.value = resp.data.valid;
     couponDiscount.value = resp.data.discount;
@@ -185,6 +261,9 @@ async function validateCoupon() {
   } catch (e) {
     couponValid.value = false;
     couponDiscount.value = 0;
+    const axiosErr = e as AxiosError<{ errors?: ApiError[] }>;
+    const errMsg = axiosErr?.response?.data?.errors?.[0]?.message;
+    couponMessages.value = [errMsg || 'Không kiểm tra được mã giảm giá'];
     notify.apiError(e, 'Lỗi kiểm tra mã');
   }
 }
@@ -198,9 +277,23 @@ function nextStep() {
     }
   }
   if (stepIndex.value === 1) {
-    if (!quote.value || quote.value.requires_quote) {
+    if (quoting.value || !quote.value || anyRequiresQuote.value) {
       notify.warn('Vui lòng chọn phòng và tính giá hợp lệ');
       return;
+    }
+  }
+  if (stepIndex.value === 2) {
+    const code = wizard.value.couponCode.trim();
+    if (code && couponValid.value === null) {
+      notify.warn('Vui lòng kiểm tra mã giảm giá hoặc xóa mã trước khi tiếp tục');
+      return;
+    }
+    if (code && couponValid.value === false) {
+      wizard.value.couponCode = '';
+      couponDiscount.value = 0;
+      couponValid.value = null;
+      couponMessages.value = [];
+      notify.warn('Mã giảm giá không hợp lệ đã được bỏ qua', 'Tiếp tục tạo đơn không áp dụng mã.');
     }
   }
   stepIndex.value++;
@@ -210,30 +303,58 @@ function prevStep() {
   if (stepIndex.value > 0) stepIndex.value--;
 }
 
-const totalAfterCoupon = computed(() => {
+const postCouponSubtotal = computed(() => {
   if (!quote.value) return 0;
-  return Math.max(0, quote.value.subtotal - couponDiscount.value);
+  return Math.max(0, combinedSubtotal.value - couponDiscount.value);
+});
+
+const rawManualDiscount = computed(() => {
+  const md = Math.max(0, Math.round(Number(wizard.value.manual_discount ?? 0) || 0));
+  return Math.min(md, postCouponSubtotal.value);
+});
+
+const finalTotal = computed(() => {
+  if (!quote.value) return 0;
+  return Math.round(Math.max(0, postCouponSubtotal.value - rawManualDiscount.value) / 1000) * 1000;
+});
+
+const effectiveManualDiscount = computed(() => {
+  if (!quote.value) return 0;
+  return Math.max(0, postCouponSubtotal.value - finalTotal.value);
 });
 
 function buildDraftBody() {
   const w = wizard.value;
+  const customerId = w.customer.id && w.customer.id > 0 ? w.customer.id : null;
+  const mergedDraftPayload: Record<string, unknown> = {
+    ...(loadedDraftPayload.value ?? {}),
+    wizard: w,
+    stepIndex: stepIndex.value,
+  };
+  if (customerId) {
+    mergedDraftPayload.customer_id = customerId;
+  } else {
+    delete mergedDraftPayload.customer_id;
+  }
   return {
+    customer_id: customerId,
     customer_phone: w.customer.phone,
     customer_name: w.customer.name,
     customer_email: w.customer.email || null,
     source: w.source,
     customer_note: w.customerNote || null,
-    coupon_code: w.couponCode.trim() || null,
+    coupon_code: w.couponCode.trim() && couponValid.value !== false ? w.couponCode.trim() : null,
     checkin: w.item.checkin ? toDateStr(w.item.checkin) : null,
     checkout: w.item.checkout ? toDateStr(w.item.checkout) : null,
     nights: quote.value?.nights ?? null,
     adults: w.item.adults,
     children: w.item.child_ages.length,
-    child_ages: w.item.child_ages,
-    subtotal: quote.value?.subtotal ?? 0,
-    discount: couponDiscount.value,
-    total: totalAfterCoupon.value,
-    draft_payload: { wizard: w, stepIndex: stepIndex.value },
+    child_ages: normalizeChildAges(w.item.child_ages),
+    subtotal: combinedSubtotal.value,
+    discount: couponDiscount.value + effectiveManualDiscount.value,
+    total: finalTotal.value,
+    booking_quote_id: w.booking_quote_id && w.booking_quote_id > 0 ? w.booking_quote_id : undefined,
+    draft_payload: mergedDraftPayload,
   };
 }
 
@@ -257,13 +378,14 @@ async function saveDraft() {
 
 // --- Step 5: Submit ---
 async function submit() {
-  if (!quote.value) return;
+  if (!quote.value || submitting.value) return;
+  duplicateQuoteError.value = null;
   submitting.value = true;
   try {
     const orderItems = wizard.value.items.length > 0
       ? [wizard.value.item, ...wizard.value.items.slice(1)]
       : [wizard.value.item];
-    const body = {
+    const body: OrderCreatePayload = {
       customer: {
         phone: wizard.value.customer.phone,
         name: wizard.value.customer.name,
@@ -277,19 +399,49 @@ async function submit() {
         checkin: toDateStr(item.checkin),
         checkout: toDateStr(item.checkout),
         adults: item.adults,
-        child_ages: item.child_ages,
+        child_ages: normalizeChildAges(item.child_ages),
         user_rooms: item.user_rooms,
       })),
-      coupon_code: wizard.value.couponCode.trim() || null,
+      coupon_code: wizard.value.couponCode.trim() && couponValid.value !== false ? wizard.value.couponCode.trim() : null,
     };
+    if (wizard.value.booking_quote_id && wizard.value.booking_quote_id > 0) {
+      body.booking_quote_id = wizard.value.booking_quote_id;
+      body.manual_discount = Math.max(0, Math.round(Number(wizard.value.manual_discount ?? 0) || 0));
+    }
+    if (draftId.value && draftId.value > 0) {
+      body.draft_id = draftId.value;
+    }
+    if (wizard.value.sales_user_id && wizard.value.sales_user_id > 0) {
+      body.sales_user_id = wizard.value.sales_user_id;
+    }
     const resp = await ordersApi.create(body, idempotencyKey.value);
-    if (draftId.value) {
+    if (draftId.value && !body.draft_id) {
       try { await ordersApi.deleteDraft(draftId.value); } catch { /* nháp mồ côi — xóa tay sau, không chặn */ }
     }
     notify.success('Đã tạo đơn', resp.data.code ?? '');
     router.push(`/orders/${resp.data.id}`);
   } catch (e) {
-    notify.apiError(e, 'Không tạo được đơn');
+    const axiosErr = e as AxiosError<{ errors?: ApiError[]; existing_order_id?: number }>;
+    const status = axiosErr?.response?.status;
+    const errors = axiosErr?.response?.data?.errors;
+    const firstErr = Array.isArray(errors) ? errors[0] : undefined;
+    const isDuplicateQuote = status === 409 && (
+      firstErr?.code === 'booking_quote_already_converted'
+      || firstErr?.code === 'quote_already_converted'
+      || firstErr?.field === 'booking_quote_id'
+      || (Boolean(wizard.value.booking_quote_id) && firstErr?.code !== 'stock_unavailable')
+    );
+    if (isDuplicateQuote) {
+      const rawExisting = firstErr?.meta?.existing_order_id ?? axiosErr?.response?.data?.existing_order_id;
+      const existingNum = Number(rawExisting);
+      const existingOrderId = Number.isFinite(existingNum) && existingNum > 0 ? existingNum : null;
+      const message = firstErr?.message?.trim()
+        || 'Báo giá này đã có đơn hàng hoặc đơn nháp đang hoạt động, không thể tạo trùng.';
+      duplicateQuoteError.value = { message, existingOrderId };
+      notify.error('Báo giá đã có đơn hàng', message);
+    } else {
+      notify.apiError(e, 'Không tạo được đơn');
+    }
   } finally {
     submitting.value = false;
   }
@@ -303,10 +455,39 @@ onMounted(async () => {
   if (!Number.isFinite(id) || id <= 0) return;
   try {
     const resp = await ordersApi.getDraft(id);
-    const payload = resp.data.draft_payload as { wizard?: typeof wizard.value; stepIndex?: number } | null;
+    const payload = resp.data.draft_payload as (OrderDraftPayload & Record<string, unknown>) | null;
+    loadedDraftPayload.value = payload ? { ...payload } : null;
+    const loadedCustomerId = Number(
+      resp.data.customer_id
+        ?? payload?.customer_id
+        ?? payload?.wizard?.customer?.id
+        ?? payload?.wizard?.customer?.customer_id
+        ?? 0,
+    );
+    const normalizedCustomerId = Number.isFinite(loadedCustomerId) && loadedCustomerId > 0 ? loadedCustomerId : null;
     if (payload?.wizard) {
-      wizard.value = payload.wizard;
+      const w = payload.wizard;
+      const quoteId = Number(w.booking_quote_id ?? payload.booking_quote_id ?? resp.data.booking_quote_id ?? 0);
+      const manualDiscount = Math.max(0, Math.round(Number(w.manual_discount ?? w.quote_discount ?? payload.manual_discount ?? 0) || 0));
+      const quotePaidAmount = Math.max(0, Math.round(Number(w.quote_paid_amount ?? payload.quote_paid_amount ?? 0) || 0));
+      const salesUserId = Number(w.sales_user_id ?? payload.sales_user_id ?? 0);
+      const defaults = createDefaultWizard();
+      wizard.value = {
+        ...defaults,
+        ...w,
+        customer: {
+          ...defaults.customer,
+          ...(w.customer ?? {}),
+          id: normalizedCustomerId,
+        },
+        booking_quote_id: Number.isFinite(quoteId) && quoteId > 0 ? quoteId : null,
+        manual_discount: manualDiscount,
+        quote_paid_amount: quotePaidAmount,
+        sales_user_id: Number.isFinite(salesUserId) && salesUserId > 0 ? salesUserId : null,
+      };
       stepIndex.value = payload.stepIndex ?? 0;
+    } else if (normalizedCustomerId) {
+      wizard.value.customer.id = normalizedCustomerId;
     }
     draftId.value = id;
     ui.setBreadcrumb([
@@ -350,7 +531,7 @@ onMounted(async () => {
           <div class="grid-2">
             <div class="field">
               <label>Số điện thoại <span class="required-mark">*</span></label>
-              <InputText v-model="wizard.customer.phone" />
+              <InputText v-model="wizard.customer.phone" @input="wizard.customer.id = null" />
             </div>
             <div class="field">
               <label>Họ tên <span class="required-mark">*</span></label>
@@ -392,7 +573,7 @@ onMounted(async () => {
             <div class="field">
               <label>Check-in</label>
               <DatePicker
-                :model-value="wizard.item.checkin ? new Date(wizard.item.checkin) : null"
+                :model-value="parseLocalDate(wizard.item.checkin)"
                 @update:model-value="(v: any) => { wizard.item.checkin = v instanceof Date ? ymdLocal(v) : ''; runQuote(); }"
                 date-format="yy-mm-dd" show-icon
               />
@@ -400,7 +581,7 @@ onMounted(async () => {
             <div class="field">
               <label>Check-out</label>
               <DatePicker
-                :model-value="wizard.item.checkout ? new Date(wizard.item.checkout) : null"
+                :model-value="parseLocalDate(wizard.item.checkout)"
                 @update:model-value="(v: any) => { wizard.item.checkout = v instanceof Date ? ymdLocal(v) : ''; runQuote(); }"
                 date-format="yy-mm-dd" show-icon
               />
@@ -411,7 +592,7 @@ onMounted(async () => {
             </div>
             <div class="field">
               <label>Tuổi các bé</label>
-              <Chips v-model="wizard.item.child_ages" separator="," @add="runQuote" @remove="runQuote" />
+              <Chips v-model="wizard.item.child_ages" separator="," @add="onChildAgesChange" @remove="onChildAgesChange" />
               <small class="muted">Nhập từng tuổi rồi Enter (vd: 5, 8)</small>
             </div>
             <div class="field">
@@ -441,7 +622,10 @@ onMounted(async () => {
               <div v-if="quote.extra_adult_subtotal > 0"><span>Giường phụ:</span> <strong>{{ formatVND(quote.extra_adult_subtotal) }}</strong></div>
               <div v-if="quote.child_surcharge_total > 0"><span>Phụ thu bé:</span> <strong>{{ formatVND(quote.child_surcharge_total) }}</strong></div>
               <div v-if="quote.ticket_subtotal > 0"><span>Vé xe:</span> <strong>{{ formatVND(quote.ticket_subtotal) }}</strong></div>
-              <div class="total"><span>Tổng tạm tính:</span> <strong>{{ formatVND(quote.total) }}</strong></div>
+              <div class="total">
+                <span>{{ activeItems.length > 1 ? `Tổng tạm tính (${activeItems.length} phòng):` : 'Tổng tạm tính:' }}</span>
+                <strong>{{ formatVND(combinedSubtotal) }}</strong>
+              </div>
             </div>
             <div v-if="quote.messages.length > 0" class="quote-messages">
               <i class="pi pi-info-circle" />
@@ -466,9 +650,12 @@ onMounted(async () => {
             Giảm giá: <strong>{{ formatVND(couponDiscount) }}</strong>
           </Message>
           <Message v-else-if="couponValid === false" severity="error" :closable="false">
-            {{ couponMessages.join('. ') }}
+            <div>{{ couponMessages.join('. ') }}</div>
+            <div v-if="couponRequiresEmailHint" class="muted" style="margin-top: 0.25rem;">
+              Quay lại Bước 1 để nhập email khách hàng rồi kiểm tra lại, hoặc bấm "Tiếp" để tiếp tục không dùng mã.
+            </div>
           </Message>
-          <p class="muted">Bỏ qua bước này nếu không có mã.</p>
+          <p class="muted">Bỏ qua bước này nếu không có mã hoặc mã không áp dụng được.</p>
         </div>
 
         <!-- Step 3: Source + note -->
@@ -497,27 +684,52 @@ onMounted(async () => {
           <Card>
             <template #content>
               <div class="confirm-kv"><span>Khách:</span> <strong>{{ wizard.customer.name }}</strong> ({{ wizard.customer.phone }})</div>
-              <div class="confirm-kv">
-                <span>Phòng:</span>
-                <strong>{{ roomOptions.find(o => o.value === wizard.item.room_id)?.label }}</strong>
+              <div v-for="(it, idx) in activeItems" :key="idx" class="confirm-item">
+                <div class="confirm-kv">
+                  <span>Phòng{{ activeItems.length > 1 ? ` #${idx + 1}` : '' }}:</span>
+                  <strong>{{ roomOptions.find(o => o.value === it.room_id)?.label ?? `Phòng #${it.room_id}` }}</strong>
+                </div>
+                <div class="confirm-kv"><span>Ngày:</span> {{ formatDate(toDateStr(it.checkin)) }} → {{ formatDate(toDateStr(it.checkout)) }}</div>
+                <div class="confirm-kv">
+                  <span>Khách:</span>
+                  <strong>{{ it.adults }} người lớn, {{ it.child_ages.length }} trẻ em</strong>
+                </div>
+                <div class="confirm-kv"><span>Loại đặt:</span> {{ it.booking_type === 'combo' ? 'Combo (phòng + vé)' : 'Phòng' }}</div>
+                <div v-if="activeItems.length > 1 && quotes[idx]" class="confirm-kv">
+                  <span>Tạm tính mục #{{ idx + 1 }}:</span>
+                  <strong>{{ formatVND(quotes[idx].subtotal) }}</strong>
+                </div>
               </div>
-              <div class="confirm-kv"><span>Ngày:</span> {{ formatDate(toDateStr(wizard.item.checkin)) }} → {{ formatDate(toDateStr(wizard.item.checkout)) }}</div>
-              <div class="confirm-kv">
-                <span>Khách:</span>
-                <strong>{{ wizard.item.adults }} người lớn, {{ wizard.item.child_ages.length }} trẻ em</strong>
-              </div>
-              <div class="confirm-kv"><span>Loại đặt:</span> {{ wizard.item.booking_type === 'combo' ? 'Combo (phòng + vé)' : 'Phòng' }}</div>
-              <div class="confirm-kv"><span>Tạm tính:</span> {{ formatVND(quote?.subtotal ?? 0) }}</div>
+              <div class="confirm-kv"><span>Tạm tính:</span> {{ formatVND(combinedSubtotal) }}</div>
               <div v-if="couponDiscount > 0" class="confirm-kv">
                 <span>Giảm giá ({{ wizard.couponCode }}):</span> <strong class="discount-amount">-{{ formatVND(couponDiscount) }}</strong>
               </div>
-              <div class="confirm-kv confirm-total">
-                <span>Tổng:</span> <strong>{{ formatVND(totalAfterCoupon) }}</strong>
+              <div v-if="effectiveManualDiscount > 0" class="confirm-kv">
+                <span>Giảm giá báo giá:</span> <strong class="discount-amount">-{{ formatVND(effectiveManualDiscount) }}</strong>
               </div>
-              <div class="confirm-kv"><span>Nguồn:</span> {{ wizard.source }}</div>
-              <div v-if="wizard.customerNote" class="confirm-kv"><span>Note:</span> {{ wizard.customerNote }}</div>
+              <div class="confirm-kv confirm-total">
+                <span>Tổng:</span> <strong>{{ formatVND(finalTotal) }}</strong>
+              </div>
+              <div v-if="wizard.quote_paid_amount > 0" class="confirm-kv">
+                <span>Đã thanh toán qua báo giá:</span> <strong class="quote-paid-amount">{{ formatVND(wizard.quote_paid_amount) }}</strong>
+              </div>
+              <div class="confirm-kv"><span>Nguồn:</span> {{ labelSource(wizard.source) }}</div>
+              <div v-if="wizard.customerNote" class="confirm-kv"><span>Ghi chú:</span> {{ wizard.customerNote }}</div>
             </template>
           </Card>
+          <Message v-if="duplicateQuoteError" severity="error" :closable="false" class="duplicate-quote-alert">
+            <div class="duplicate-quote-content">
+              <span>{{ duplicateQuoteError.message }}</span>
+              <a
+                v-if="duplicateQuoteError.existingOrderId"
+                :href="`/vie-admin/orders/${duplicateQuoteError.existingOrderId}`"
+                class="duplicate-order-link"
+                @click.prevent="router.push(`/orders/${duplicateQuoteError.existingOrderId}`)"
+              >
+                Xem đơn hàng #{{ duplicateQuoteError.existingOrderId }}
+              </a>
+            </div>
+          </Message>
         </div>
 
       </template>
@@ -526,13 +738,14 @@ onMounted(async () => {
         <div class="wizard-footer">
           <div class="wizard-footer-left">
             <Button label="Quay lại" severity="secondary" outlined :disabled="stepIndex === 0 || submitting" @click="prevStep" />
-            <Button label="Lưu nháp" icon="pi pi-save" severity="secondary" text :loading="savingDraft" :disabled="submitting" @click="saveDraft" />
+            <Button label="Lưu nháp" icon="pi pi-save" severity="secondary" text :loading="savingDraft" :disabled="submitting || savingDraft" @click="saveDraft" />
           </div>
           <Button
             v-if="stepIndex < steps.length - 1"
             label="Tiếp"
             icon="pi pi-arrow-right"
             icon-pos="right"
+            :disabled="stepIndex === 1 && quoting"
             @click="nextStep"
           />
           <Button
@@ -540,6 +753,7 @@ onMounted(async () => {
             label="Tạo đơn"
             icon="pi pi-check"
             :loading="submitting"
+            :disabled="submitting || savingDraft"
             severity="success"
             @click="submit"
           />
@@ -552,6 +766,10 @@ onMounted(async () => {
 <style scoped>
 .wizard-steps { margin-bottom: 1.5rem; }
 .discount-amount { color: var(--p-red-600); }
+.quote-paid-amount { color: var(--p-green-700, #15803d); }
+.duplicate-quote-alert { margin-top: 1rem; }
+.duplicate-quote-content { display: flex; flex-wrap: wrap; align-items: center; gap: 0.75rem; }
+.duplicate-order-link { font-weight: 600; text-decoration: underline; color: inherit; }
 .wizard-card :deep(.p-card-content) { padding: 0; }
 .step-content { padding: 1.5rem; min-height: 320px; }
 .step-content h3 { margin: 0 0 1.25rem; font-size: 1.1rem; }
@@ -572,6 +790,7 @@ onMounted(async () => {
 .quote-messages { display: flex; gap: 0.5rem; margin-top: 0.75rem; color: var(--p-text-muted-color); font-size: 0.85rem; }
 .quote-messages ul { margin: 0; padding-left: 1rem; }
 .muted { color: var(--p-text-muted-color); font-size: 0.85rem; margin-top: 0.5rem; }
+.confirm-item { padding-bottom: 0.35rem; margin-bottom: 0.35rem; border-bottom: 1px solid var(--p-surface-200); }
 .confirm-kv { padding: 0.4rem 0; display: flex; justify-content: space-between; border-bottom: 1px dashed var(--p-surface-200); }
 .confirm-kv:last-child { border-bottom: 0; }
 .confirm-total { border-top: 2px solid var(--p-surface-300); padding-top: 0.75rem; margin-top: 0.5rem; font-size: 1.05rem; }

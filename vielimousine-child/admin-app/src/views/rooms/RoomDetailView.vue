@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue';
-import { useRoute } from 'vue-router';
+import { useRoute, useRouter } from 'vue-router';
 import Card from 'primevue/card';
 import InputText from 'primevue/inputtext';
 import InputNumber from 'primevue/inputnumber';
@@ -20,8 +20,10 @@ import type { MediaItem } from '@/types/media';
 import MediaPickerDialog from '@/components/media/MediaPickerDialog.vue';
 import MediaThumb from '@/components/media/MediaThumb.vue';
 import PageHeader from '@/components/PageHeader.vue';
+import EmptyState from '@/components/EmptyState.vue';
 
 const route = useRoute();
+const router = useRouter();
 const ui = useUIStore();
 const lookup = useLookupStore();
 const auth = useAuthStore();
@@ -57,10 +59,14 @@ function blankRule(roomId: number): Surcharge {
   };
 }
 
+function sortSurcharges() {
+  surcharges.value = [...surcharges.value].sort(
+    (a, b) => (a.child_index_min - b.child_index_min) || (a.age_from - b.age_from),
+  );
+}
+
 const childRules = computed(() =>
-  surcharges.value
-    .filter((s) => s.guest_type === 'child')
-    .sort((a, b) => (a.child_index_min - b.child_index_min) || (a.age_from - b.age_from)),
+  surcharges.value.filter((s) => s.guest_type === 'child'),
 );
 
 function indexOfRule(rule: Surcharge): number {
@@ -76,6 +82,15 @@ function addRule() {
 }
 
 async function saveRule(rule: Surcharge, index: number) {
+  if (!canEditPricing.value) return;
+  if (rule.age_from > rule.age_to) {
+    notify.warn('Tuổi từ phải nhỏ hơn hoặc bằng tuổi đến');
+    return;
+  }
+  if (rule.child_index_max !== null && rule.child_index_min > rule.child_index_max) {
+    notify.warn('Thứ tự trẻ từ phải nhỏ hơn hoặc bằng đến');
+    return;
+  }
   savingRule.value = index;
   try {
     const payload: Partial<Surcharge> = {
@@ -95,6 +110,7 @@ async function saveRule(rule: Surcharge, index: number) {
       ? await surchargesApi.create(payload)
       : await surchargesApi.update(rule.id, payload);
     surcharges.value[index] = { ...resp.data };
+    sortSurcharges();
     await lookup.refresh();
     notify.success('Đã lưu phụ thu');
   } catch (e) {
@@ -187,10 +203,13 @@ async function load() {
     await lookup.ensureLoaded();
     const [roomResp, surResp] = await Promise.all([
       roomsApi.get(id.value),
-      surchargesApi.list({ room_id: id.value, per_page: 200 }),
+      canEditPricing.value
+        ? surchargesApi.list({ room_id: id.value, per_page: 200 })
+        : Promise.resolve({ data: [] as Surcharge[] }),
     ]);
     room.value = { ...roomResp.data, name: decodeEntities(roomResp.data.name) };
     surcharges.value = surResp.data.map((s) => ({ ...s }));
+    sortSurcharges();
     ui.setBreadcrumb([
       { label: 'Phòng', to: '/rooms' },
       { label: room.value.name },
@@ -211,6 +230,14 @@ onMounted(load);
 
 async function save() {
   if (!room.value) return;
+  if (room.value.included_adults > room.value.max_adults) {
+    notify.warn('Số người lớn gồm trong giá không được vượt quá số người lớn tối đa');
+    return;
+  }
+  if (room.value.free_children_count > room.value.max_children) {
+    notify.warn('Số bé miễn phí không được vượt quá số trẻ em tối đa');
+    return;
+  }
   saving.value = true;
   try {
     await roomsApi.update(id.value, {
@@ -293,7 +320,7 @@ async function save() {
       <Button label="Lưu" icon="pi pi-save" :loading="saving" @click="save" />
     </div>
 
-    <Card class="surcharge-card">
+    <Card v-if="canEditPricing" class="surcharge-card">
       <template #title>Phụ thu trẻ em</template>
       <template #content>
         <p class="muted-inline">
@@ -384,6 +411,14 @@ async function save() {
       @select="onPickerSelect"
     />
   </div>
+  <EmptyState
+    v-else
+    icon="pi pi-th-large"
+    title="Không tìm thấy phòng"
+    description="Phòng không tồn tại hoặc không thể tải dữ liệu."
+  >
+    <Button label="Quay lại danh sách" icon="pi pi-arrow-left" outlined @click="router.push('/rooms')" />
+  </EmptyState>
 </template>
 
 <style scoped>

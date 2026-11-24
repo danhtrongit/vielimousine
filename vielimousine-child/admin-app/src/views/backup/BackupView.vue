@@ -9,10 +9,14 @@ import Card from 'primevue/card';
 import Message from 'primevue/message';
 import PageHeader from '@/components/PageHeader.vue';
 import { useUIStore } from '@/stores/ui.store';
+import { useLookupStore, loadOrderSources } from '@/stores/lookup.store';
 import { useNotify } from '@/composables/useNotify';
 import { backupApi, type BackupTable } from '@/api/backup.api';
 
+const MAX_BACKUP_BYTES = 20 * 1024 * 1024; // 20 MB
+
 const ui = useUIStore();
+const lookup = useLookupStore();
 const notify = useNotify();
 
 const tables = ref<BackupTable[]>([]);
@@ -24,10 +28,11 @@ const restoreSql = ref('');
 const restoreFileName = ref('');
 const confirmText = ref('');
 const restoring = ref(false);
+const restoreErrors = ref<string[]>([]);
 const canRestore = computed(() => confirmText.value === 'RESTORE' && restoreSql.value.trim() !== '');
 
-onMounted(async () => {
-  ui.setBreadcrumb([{ label: 'Sao lưu & Phục hồi' }]);
+async function loadTables(): Promise<void> {
+  loading.value = true;
   try {
     const resp = await backupApi.tables();
     tables.value = resp.data;
@@ -38,6 +43,11 @@ onMounted(async () => {
   } finally {
     loading.value = false;
   }
+}
+
+onMounted(async () => {
+  ui.setBreadcrumb([{ label: 'Sao lưu & Phục hồi' }]);
+  await loadTables();
 });
 
 function downloadFile(filename: string, content: string): void {
@@ -67,11 +77,24 @@ async function doBackup(): Promise<void> {
 }
 
 function onFile(e: Event): void {
-  const file = (e.target as HTMLInputElement).files?.[0];
+  const input = e.target as HTMLInputElement;
+  const file = input.files?.[0];
   if (!file) return;
+  restoreErrors.value = [];
+  if (file.size > MAX_BACKUP_BYTES) {
+    restoreSql.value = '';
+    restoreFileName.value = '';
+    input.value = '';
+    restoreErrors.value = [`File quá lớn (${(file.size / 1024 / 1024).toFixed(1)} MB). Giới hạn tối đa 20 MB.`];
+    return;
+  }
   restoreFileName.value = file.name;
   const reader = new FileReader();
   reader.onload = () => { restoreSql.value = String(reader.result ?? ''); };
+  reader.onerror = () => {
+    restoreSql.value = '';
+    restoreErrors.value = [`Không đọc được file "${file.name}".`];
+  };
   reader.readAsText(file);
 }
 
@@ -79,17 +102,24 @@ async function doRestore(): Promise<void> {
   if (!canRestore.value) return;
   if (!window.confirm('Phục hồi sẽ GHI ĐÈ dữ liệu các bảng trong file. Tiếp tục?')) return;
   restoring.value = true;
+  restoreErrors.value = [];
   try {
     const resp = await backupApi.restore(restoreSql.value, confirmText.value);
     const errs = resp.data.errors ?? [];
     if (errs.length > 0) {
-      notify.apiError(null, `Phục hồi có lỗi (đã có snapshot ${resp.data.snapshot_file}): ${errs.join('; ')}`);
+      restoreErrors.value = [
+        `Phục hồi có lỗi (đã tạo snapshot ${resp.data.snapshot_file}):`,
+        ...errs,
+      ];
+      notify.apiError(null, `Phục hồi có ${errs.length} lỗi`);
     } else {
       notify.success('Đã phục hồi', `${resp.data.tables_restored.length} bảng · snapshot: ${resp.data.snapshot_file}`);
     }
     confirmText.value = '';
+    await Promise.all([loadTables(), lookup.refresh(), loadOrderSources(true)]);
   } catch (e) {
     notify.apiError(e, 'Phục hồi thất bại');
+    restoreErrors.value = ['Phục hồi thất bại. Kiểm tra lại file SQL hoặc thông báo lỗi từ máy chủ.'];
   } finally {
     restoring.value = false;
   }
@@ -121,6 +151,9 @@ async function doRestore(): Promise<void> {
       <template #title>Phục hồi</template>
       <template #content>
         <Message severity="warn" :closable="false">Phục hồi sẽ GHI ĐÈ dữ liệu các bảng có trong file. Hệ thống tự lưu snapshot trước khi ghi đè.</Message>
+        <Message v-if="restoreErrors.length > 0" severity="error" :closable="true" @close="restoreErrors = []" class="mt-error">
+          <div v-for="(err, idx) in restoreErrors" :key="idx">{{ err }}</div>
+        </Message>
         <div class="field">
           <label>Chọn file .sql</label>
           <input type="file" accept=".sql" @change="onFile" />

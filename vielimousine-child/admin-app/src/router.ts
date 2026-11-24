@@ -152,7 +152,7 @@ function reloadOnce(targetPath: string): void {
 
 router.onError((err, to) => {
   if (isChunkLoadError(err)) {
-    reloadOnce(to.fullPath);
+    reloadOnce(router.resolve(to.fullPath).href);
   }
 });
 

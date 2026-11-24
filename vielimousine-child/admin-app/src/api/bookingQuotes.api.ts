@@ -1,6 +1,11 @@
 import { api } from './client';
 import type { Envelope } from '@/types/envelope';
-import type { BookingQuote, BookingQuoteDetail, BookingQuotePayload } from '@/types/bookingQuote';
+import type {
+  BookingQuote,
+  BookingQuoteDetail,
+  BookingQuotePayload,
+  ResolvePaymentReviewPayload,
+} from '@/types/bookingQuote';
 
 function requestBody(body: BookingQuotePayload): Omit<BookingQuotePayload, 'lines'> {
   // Prices and snapshots are server-owned. Keep generated lines in the response
@@ -26,4 +31,6 @@ export const bookingQuotesApi = {
     api.post<Envelope<BookingQuote>>(`/booking-quotes/${id}/duplicate`).then((r) => r.data),
   orderDraft: (id: number) =>
     api.post<Envelope<{ id: number }>>(`/booking-quotes/${id}/order-draft`).then((r) => r.data),
+  resolvePaymentReview: (id: number, body: ResolvePaymentReviewPayload) =>
+    api.post<Envelope<BookingQuoteDetail>>(`/booking-quotes/${id}/payment-review/resolve`, body).then((r) => r.data),
 };

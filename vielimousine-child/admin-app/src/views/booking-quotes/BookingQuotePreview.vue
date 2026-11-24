@@ -1,18 +1,57 @@
 <script setup lang="ts">
 import { computed } from 'vue';
 import Tag from 'primevue/tag';
-import type { BookingQuote, BookingQuotePayload } from '@/types/bookingQuote';
+import type { BookingQuote, BookingQuoteLinePayload, BookingQuotePayload } from '@/types/bookingQuote';
 import { formatDate, formatVND } from '@/composables/useFormat';
 import { effectiveStatusLabels, lineTotal, quoteAmounts } from './bookingQuoteForm';
 
 const props = defineProps<{
   model: BookingQuotePayload;
   quote?: BookingQuote | null;
+  amounts?: { subtotal: number; total: number; deposit: number; remaining: number };
+  lines?: BookingQuoteLinePayload[];
 }>();
 
-const amounts = computed(() => props.quote
-  ? { subtotal: props.quote.subtotal, total: props.quote.total, deposit: props.quote.deposit_amount, remaining: props.quote.remaining_amount }
-  : quoteAmounts(props.model));
+const isServerLocked = computed(() =>
+  Boolean(props.quote && (props.quote.status !== 'draft' || props.quote.payment_status !== 'unpaid')),
+);
+
+const displayLines = computed(() =>
+  isServerLocked.value && props.quote
+    ? props.quote.lines
+    : (props.lines ?? props.model.lines),
+);
+
+const resolvedAmounts = computed(() => {
+  if (isServerLocked.value && props.quote) {
+    return {
+      subtotal: props.quote.subtotal,
+      total: props.quote.total,
+      deposit: props.quote.deposit_amount,
+      remaining: props.quote.remaining_amount,
+    };
+  }
+  return props.amounts
+    ?? (props.quote
+      ? {
+          subtotal: props.quote.subtotal,
+          total: props.quote.total,
+          deposit: props.quote.deposit_amount,
+          remaining: props.quote.remaining_amount,
+        }
+      : quoteAmounts(props.model));
+});
+
+const displayDiscount = computed(() =>
+  isServerLocked.value && props.quote ? props.quote.discount : props.model.discount,
+);
+
+const needsPricing = computed(() =>
+  !isServerLocked.value
+  && props.model.items.length > 0
+  && displayLines.value.length === 0
+  && resolvedAmounts.value.subtotal === 0,
+);
 const statusSeverity = computed(() => {
   switch (props.quote?.effective_status) {
     case 'published': return 'success';
@@ -50,29 +89,35 @@ const statusSeverity = computed(() => {
 
     <p v-if="model.description" class="preline description">{{ model.description }}</p>
 
-    <div class="price-table-wrap">
-      <table class="price-table">
-        <thead>
-          <tr><th>Nội dung</th><th>SL</th><th>Đơn giá</th><th>Thành tiền</th></tr>
-        </thead>
-        <tbody>
-          <tr v-for="(line, index) in model.lines" :key="index">
-            <td>{{ line.label || 'Dòng giá' }} <small v-if="line.unit">/ {{ line.unit }}</small></td>
-            <td>{{ line.quantity }}</td>
-            <td>{{ formatVND(line.unit_price) }}</td>
-            <td><strong>{{ formatVND(props.quote ? line.line_total : lineTotal(line)) }}</strong></td>
-          </tr>
-        </tbody>
-      </table>
+    <div v-if="needsPricing" class="pricing-empty-state" role="status">
+      <i class="pi pi-info-circle" aria-hidden="true" />
+      <span>Chưa có giá, bấm Tính giá để xem tạm tính và tiền cọc.</span>
     </div>
+    <template v-else>
+      <div class="price-table-wrap">
+        <table class="price-table">
+          <thead>
+            <tr><th>Nội dung</th><th>SL</th><th>Đơn giá</th><th>Thành tiền</th></tr>
+          </thead>
+          <tbody>
+            <tr v-for="(line, index) in displayLines" :key="index">
+              <td>{{ line.label || 'Dòng giá' }} <small v-if="line.unit">/ {{ line.unit }}</small></td>
+              <td>{{ line.quantity }}</td>
+              <td>{{ formatVND(line.unit_price) }}</td>
+              <td><strong>{{ formatVND(line.line_total ?? lineTotal(line)) }}</strong></td>
+            </tr>
+          </tbody>
+        </table>
+      </div>
 
-    <div class="summary">
-      <div><span>Tạm tính</span><strong>{{ formatVND(amounts.subtotal) }}</strong></div>
-      <div v-if="model.discount > 0"><span>Giảm giá</span><strong>− {{ formatVND(model.discount) }}</strong></div>
-      <div class="grand-total"><span>Tổng cộng</span><strong>{{ formatVND(amounts.total) }}</strong></div>
-      <div class="deposit"><span>Tiền cọc cần thanh toán</span><strong>{{ formatVND(amounts.deposit) }}</strong></div>
-      <div><span>Còn lại sau cọc</span><strong>{{ formatVND(amounts.remaining) }}</strong></div>
-    </div>
+      <div class="summary">
+        <div><span>Tạm tính</span><strong>{{ formatVND(resolvedAmounts.subtotal) }}</strong></div>
+        <div v-if="displayDiscount > 0"><span>Giảm giá</span><strong>− {{ formatVND(displayDiscount) }}</strong></div>
+        <div class="grand-total"><span>Tổng cộng</span><strong>{{ formatVND(resolvedAmounts.total) }}</strong></div>
+        <div class="deposit"><span>Tiền cọc cần thanh toán</span><strong>{{ formatVND(resolvedAmounts.deposit) }}</strong></div>
+        <div><span>Còn lại sau cọc</span><strong>{{ formatVND(resolvedAmounts.remaining) }}</strong></div>
+      </div>
+    </template>
 
     <div class="details-grid">
       <section v-if="model.inclusions"><h3>Bao gồm</h3><p class="preline">{{ model.inclusions }}</p></section>
@@ -111,6 +156,17 @@ h2 { margin: .35rem 0 0; font-size: clamp(1.35rem, 3vw, 2rem); color: var(--app-
 .trip-meta span { font-size: .75rem; color: var(--app-text-muted); }
 .description { margin: var(--space-5) 0; }
 .price-table-wrap { overflow-x: auto; margin-top: var(--space-5); }
+.pricing-empty-state {
+  margin-top: var(--space-5);
+  padding: var(--space-4);
+  display: flex;
+  align-items: center;
+  gap: var(--space-2);
+  border: 1px dashed var(--app-card-border);
+  border-radius: var(--radius-lg);
+  background: var(--app-muted-bg);
+  color: var(--app-text-muted);
+}
 .price-table { width: 100%; border-collapse: collapse; min-width: 560px; }
 .price-table th, .price-table td { text-align: left; padding: .8rem .65rem; border-bottom: 1px solid var(--app-divider); }
 .price-table th { font-size: .75rem; text-transform: uppercase; letter-spacing: .04em; color: var(--app-text-muted); }

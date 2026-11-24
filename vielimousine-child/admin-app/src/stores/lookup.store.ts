@@ -31,6 +31,8 @@ async function fetchAllPages<T>(
   return first.data.concat(...rest.map((r) => r.data));
 }
 
+let inflight: Promise<void> | null = null;
+
 export const useLookupStore = defineStore('lookup', {
   state: () => ({
     hotels: [] as Hotel[],
@@ -59,26 +61,34 @@ export const useLookupStore = defineStore('lookup', {
   },
   actions: {
     async ensureLoaded() {
-      if (this.loaded || this.loading) return;
+      if (this.loaded) return;
+      if (inflight) return inflight;
       this.loading = true;
-      try {
-        const [hotelsAll, roomsAll, surchargesAll, usersResp] = await Promise.all([
-          fetchAllPages(hotelsApi.list, { is_active: 1 }),
-          fetchAllPages(roomsApi.list, { is_active: 1 }),
-          fetchAllPages(surchargesApi.list, { is_active: 1 }),
-          usersApi.list().catch(() => ({ data: [] as VieUser[] })),
-          loadOrderSources(),
-        ]);
-        this.hotels = hotelsAll.map((h) => ({ ...h, name: decodeEntities(h.name) }));
-        this.rooms = roomsAll.map((r) => ({ ...r, name: decodeEntities(r.name) }));
-        this.surcharges = surchargesAll.map((s) => ({ ...s, label: decodeEntities(s.label) }));
-        this.users = (usersResp.data ?? []).map((u) => ({ ...u, display_name: decodeEntities(u.display_name) }));
-        this.loaded = true;
-      } finally {
-        this.loading = false;
-      }
+      inflight = (async () => {
+        try {
+          const [hotelsAll, roomsAll, surchargesAll, usersResp] = await Promise.all([
+            fetchAllPages(hotelsApi.list, { is_active: 1 }),
+            fetchAllPages(roomsApi.list, { is_active: 1 }),
+            fetchAllPages(surchargesApi.list, { is_active: 1 }),
+            usersApi.list().catch(() => ({ data: [] as VieUser[] })),
+            loadOrderSources(),
+          ]);
+          this.hotels = hotelsAll.map((h) => ({ ...h, name: decodeEntities(h.name) }));
+          this.rooms = roomsAll.map((r) => ({ ...r, name: decodeEntities(r.name) }));
+          this.surcharges = surchargesAll.map((s) => ({ ...s, label: decodeEntities(s.label) }));
+          this.users = (usersResp.data ?? []).map((u) => ({ ...u, display_name: decodeEntities(u.display_name) }));
+          this.loaded = true;
+        } finally {
+          this.loading = false;
+          inflight = null;
+        }
+      })();
+      return inflight;
     },
     async refresh() {
+      if (inflight) {
+        try { await inflight; } catch { /* ignore prior error before retrying */ }
+      }
       this.loaded = false;
       await this.ensureLoaded();
     },

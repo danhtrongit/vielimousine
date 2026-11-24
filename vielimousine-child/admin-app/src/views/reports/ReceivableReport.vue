@@ -6,8 +6,10 @@ import Column from 'primevue/column';
 import Button from 'primevue/button';
 import StatusTag from '@/components/StatusTag.vue';
 import { useCsvExport } from '@/composables/useCsvExport';
-import { formatVND, formatDate } from '@/composables/useFormat';
+import { formatVND, formatDate, ymdLocal } from '@/composables/useFormat';
 import { useNotify } from '@/composables/useNotify';
+import { labelOrderStatus } from '@/stores/lookup.store';
+import { countsAsRevenue } from './reportHelpers';
 import type { Order } from '@/types/order';
 
 const props = defineProps<{ orders: Order[] }>();
@@ -15,15 +17,13 @@ const csv = useCsvExport();
 const notify = useNotify();
 
 const receivables = computed(() => {
+  const todayStr = ymdLocal(new Date());
   return props.orders
-    .filter((o) =>
-      ['cancelled', 'no_show', 'draft'].indexOf(o.status) === -1 &&
-      (o.paid_amount ?? 0) < (o.total ?? 0)
-    )
+    .filter((o) => countsAsRevenue(o) && (o.paid_amount ?? 0) < (o.total ?? 0))
     .map((o) => ({
       ...o,
       remaining: (o.total ?? 0) - (o.paid_amount ?? 0),
-      is_overdue: o.checkin ? new Date(o.checkin) < new Date() : false,
+      is_overdue: o.checkin ? o.checkin < todayStr : false,
     }))
     .sort((a, b) => b.remaining - a.remaining);
 });
@@ -36,7 +36,7 @@ const overdueCount = computed(() => receivables.value.filter((o) => o.is_overdue
 function exportCsv() {
   try {
     csv.downloadCsv(
-      `vie-receivable-${new Date().toISOString().slice(0, 10)}.csv`,
+      `vie-receivable-${ymdLocal(new Date())}.csv`,
       ['Mã đơn', 'Khách hàng', 'SĐT', 'Check-in', 'Tổng', 'Đã trả', 'Còn phải thu', 'Trạng thái', 'Quá hạn'],
       receivables.value.map((o) => [
         o.code,
@@ -46,7 +46,7 @@ function exportCsv() {
         o.total,
         o.paid_amount,
         o.remaining,
-        o.status,
+        labelOrderStatus(o.status),
         o.is_overdue ? '1' : '0',
       ])
     );

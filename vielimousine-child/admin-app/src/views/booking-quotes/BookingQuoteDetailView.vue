@@ -23,7 +23,14 @@ import { useUIStore } from '@/stores/ui.store';
 import { useAuthStore } from '@/stores/auth.store';
 import { useLookupStore } from '@/stores/lookup.store';
 import { formatDateTime, formatVND, ymdLocal } from '@/composables/useFormat';
-import type { BookingQuote, BookingQuoteDetail, BookingQuoteItemPayload, BookingQuotePayload } from '@/types/bookingQuote';
+import type {
+  BookingQuote,
+  BookingQuoteDetail,
+  BookingQuoteItemPayload,
+  BookingQuotePayload,
+  BookingQuotePayment,
+  BookingQuotePaymentReceipt,
+} from '@/types/bookingQuote';
 import type { CustomerListItem } from '@/types/customer';
 import BookingQuotePreview from './BookingQuotePreview.vue';
 import {
@@ -49,6 +56,8 @@ const form = ref<BookingQuotePayload>(createDefaultQuote());
 const loading = ref(false);
 const saving = ref(false);
 const actionLoading = ref(false);
+const resolvingReceiptId = ref<number | null>(null);
+const resolvingAction = ref<'accept' | 'dismiss' | null>(null);
 const loadError = ref(false);
 const viewMode = ref<'edit' | 'preview'>('edit');
 const skipNextRouteLoad = ref(false);
@@ -119,9 +128,25 @@ const amounts = computed(() => {
   const deposit = Math.min(total, rawDeposit);
   return { subtotal, total, deposit, remaining: Math.max(0, total - deposit) };
 });
+const previewLines = computed(() => {
+  if (pricing.value) {
+    const room = selection.value.room_id ? lookup.roomById(selection.value.room_id) : undefined;
+    const hotel = room ? lookup.hotelById(room.hotel_id) : undefined;
+    const label = [hotel?.name, room?.name || form.value.title || 'Phòng'].filter(Boolean).join(' - ');
+    return [{
+      label,
+      quantity: 1,
+      unit: 'gói lưu trú',
+      unit_price: pricing.value.subtotal,
+      line_total: pricing.value.subtotal,
+    }];
+  }
+  return form.value.lines;
+});
 const reviewReceipts = computed(() => (quote.value?.payments ?? [])
   .flatMap((payment) => payment.receipts ?? [])
   .filter((receipt) => receipt.outcome === 'review'));
+const hasPendingReview = computed(() => Boolean(quote.value?.payment_review) || reviewReceipts.value.length > 0);
 
 const validUntilDate = computed({
   get: () => form.value.valid_until ? new Date(form.value.valid_until.replace(' ', 'T')) : null,
@@ -163,7 +188,7 @@ async function load() {
     selection.value = emptyItem();
     autoFilledRoomId = null;
     pricing.value = null;
-    void lookup.ensureLoaded();
+    await lookup.ensureLoaded();
     viewMode.value = 'edit';
     return;
   }
@@ -184,7 +209,11 @@ async function load() {
     selection.value = form.value.items[0] ? { ...form.value.items[0], child_ages: [...form.value.items[0].child_ages] } : emptyItem();
     autoFilledRoomId = selection.value.room_id || null;
     pricing.value = null;
-    void lookup.ensureLoaded();
+    await lookup.ensureLoaded();
+    if (selection.value.room_id && !form.value.title) {
+      autoFilledRoomId = null;
+      applyRoomDefaults();
+    }
     viewMode.value = response.data.status === 'draft' ? 'edit' : 'preview';
     setBreadcrumb(response.data);
   } catch (error) {
@@ -215,6 +244,19 @@ function syncSelection() {
   const first = selection.value.room_id && selection.value.checkin && selection.value.checkout
     ? { ...selection.value, child_ages: [...selection.value.child_ages] }
     : null;
+  const prevFirst = form.value.items[0];
+  const itemChanged = !first
+    || !prevFirst
+    || prevFirst.room_id !== first.room_id
+    || prevFirst.booking_type !== first.booking_type
+    || prevFirst.checkin !== first.checkin
+    || prevFirst.checkout !== first.checkout
+    || prevFirst.adults !== first.adults
+    || prevFirst.user_rooms !== first.user_rooms
+    || prevFirst.child_ages.join(',') !== first.child_ages.join(',');
+  if (itemChanged) {
+    form.value.lines = [];
+  }
   if (first) {
     // The public quote trip dates must describe the selected room stay.
     form.value.trip_start = first.checkin;
@@ -258,6 +300,7 @@ async function runQuote() {
   const item = selection.value;
   if (!item.room_id || !item.checkin || !item.checkout || item.checkout <= item.checkin) {
     pricing.value = null;
+    form.value.lines = [];
     pricingPending.value = false;
     return;
   }
@@ -269,6 +312,7 @@ async function runQuote() {
   } catch (error) {
     if (requestId === pricingRequestId) {
       pricing.value = null;
+      form.value.lines = [];
       notify.apiError(error, 'Không tính được giá phòng');
     }
   } finally {
@@ -285,7 +329,7 @@ function validate(forPublish = false): boolean {
     notify.warn('Lựa chọn phòng này cần liên hệ báo giá trước khi phát hành.');
     return false;
   }
-  const errors = validateQuote(form.value, forPublish);
+  const errors = validateQuote(form.value, forPublish, pricing.value?.subtotal ?? null);
   if (errors.length) {
     notify.warn(errors[0], errors.length > 1 ? `Còn ${errors.length - 1} mục cần kiểm tra.` : undefined);
     return false;
@@ -426,6 +470,60 @@ async function revokeQuote() {
     actionLoading.value = false;
   }
 }
+
+function paymentRowStatusLabel(status: BookingQuotePayment['status']): string {
+  switch (status) {
+    case 'paid': return 'Đã nhận';
+    case 'review': return 'Cần đối soát';
+    case 'dismissed': return 'Đã bỏ qua';
+    case 'cancelled': return 'Đã hủy';
+    default: return 'Đang chờ';
+  }
+}
+
+function paymentRowStatusSeverity(status: BookingQuotePayment['status']): string {
+  switch (status) {
+    case 'paid': return 'success';
+    case 'review': return 'danger';
+    default: return 'secondary';
+  }
+}
+
+function requestResolveReview(receipt: BookingQuotePaymentReceipt, action: 'accept' | 'dismiss') {
+  if (!quote.value || resolvingReceiptId.value !== null) return;
+  const isAccept = action === 'accept';
+  confirm.require({
+    header: isAccept ? 'Chấp nhận khoản thanh toán?' : 'Bỏ qua khoản thanh toán?',
+    message: isAccept
+      ? `Xác nhận ghi nhận giao dịch ${receipt.transaction_id} (${formatVND(receipt.received_amount)}) vào số tiền đã thu của báo giá.`
+      : `Đánh dấu bỏ qua giao dịch ${receipt.transaction_id} (${formatVND(receipt.received_amount)}). Số tiền đã thu của báo giá sẽ không thay đổi.`,
+    icon: isAccept ? 'pi pi-check-circle' : 'pi pi-times-circle',
+    rejectLabel: 'Hủy',
+    acceptLabel: isAccept ? 'Chấp nhận' : 'Bỏ qua',
+    acceptClass: isAccept ? undefined : 'p-button-danger',
+    accept: () => { void resolvePaymentReview(receipt.id, action); },
+  });
+}
+
+async function resolvePaymentReview(receiptId: number, action: 'accept' | 'dismiss') {
+  if (!quote.value || resolvingReceiptId.value !== null) return;
+  resolvingReceiptId.value = receiptId;
+  resolvingAction.value = action;
+  try {
+    const response = await bookingQuotesApi.resolvePaymentReview(quote.value.id, {
+      receipt_id: receiptId,
+      action,
+    });
+    quote.value = { ...response.data, payments: response.data.payments ?? [] };
+    form.value = quoteToPayload(response.data);
+    notify.success(action === 'accept' ? 'Đã chấp nhận khoản thanh toán' : 'Đã bỏ qua khoản đối soát');
+  } catch (error) {
+    notify.apiError(error, 'Không xử lý được đối soát thanh toán');
+  } finally {
+    resolvingReceiptId.value = null;
+    resolvingAction.value = null;
+  }
+}
 </script>
 
 <template>
@@ -468,8 +566,14 @@ async function revokeQuote() {
       </template>
     </PageHeader>
 
-    <Message v-if="quote?.payment_review" severity="error" :closable="false" class="review-warning">
-      <strong>Cần đối soát thanh toán.</strong> Có khoản tiền không khớp hoặc đến sau khi báo giá không còn khả dụng. Không yêu cầu khách thanh toán thêm trước khi kiểm tra.
+    <Message v-if="hasPendingReview" severity="error" :closable="false" class="review-warning">
+      <strong>Cần đối soát thanh toán.</strong>
+      <template v-if="reviewReceipts.length > 0">
+        Có {{ reviewReceipts.length }} khoản chuyển khoản đang chờ đối soát. Vui lòng kiểm tra và chọn Chấp nhận hoặc Bỏ qua bên dưới; không yêu cầu khách thanh toán thêm trước khi xác minh.
+      </template>
+      <template v-else>
+        Có khoản tiền không khớp hoặc đến sau khi báo giá không còn khả dụng. Không yêu cầu khách thanh toán thêm trước khi kiểm tra.
+      </template>
     </Message>
 
     <div v-if="quote" class="status-strip" aria-label="Trạng thái báo giá">
@@ -570,6 +674,15 @@ async function revokeQuote() {
           </div>
         </section>
 
+        <section class="form-card" aria-labelledby="display-heading">
+          <div class="section-heading"><span>4</span><div><h2 id="display-heading">Thông tin hiển thị trên báo giá</h2><p>Tự động điền theo phòng đã chọn; có thể tùy chỉnh trước khi phát hành.</p></div></div>
+          <div class="field-grid">
+            <div class="field span-2"><label for="quote-title">Tiêu đề báo giá <em>*</em></label><InputText id="quote-title" v-model="form.title" placeholder="Vd: Khách sạn — Hạng phòng" /></div>
+            <div class="field span-2"><label for="quote-greeting">Lời chào</label><Textarea id="quote-greeting" v-model="form.greeting" rows="3" auto-resize /></div>
+            <div class="field span-2"><label for="quote-description">Mô tả dịch vụ / phòng</label><Textarea id="quote-description" v-model="form.description" rows="4" auto-resize /></div>
+          </div>
+        </section>
+
         <section class="form-card" aria-labelledby="contact-heading">
           <div class="section-heading"><span>5</span><div><h2 id="contact-heading">Người phụ trách</h2><p>Lưu cùng báo giá để khách luôn có đúng đầu mối hỗ trợ.</p></div></div>
           <div class="field-grid three">
@@ -601,7 +714,7 @@ async function revokeQuote() {
 
     <template v-else>
       <div class="preview-layout">
-        <BookingQuotePreview :model="form" :quote="quote" />
+        <BookingQuotePreview :model="form" :quote="quote" :amounts="amounts" :lines="previewLines" />
         <aside v-if="quote && !editable" class="operations-card">
           <h2>Thanh toán</h2>
           <div class="money-highlight"><span>Đã thu</span><strong>{{ formatVND(quote.paid_amount) }}</strong></div>
@@ -622,7 +735,7 @@ async function revokeQuote() {
             <Column field="expected_amount" header="Dự kiến"><template #body="{ data }">{{ formatVND(data.expected_amount) }}</template></Column>
             <Column field="received_amount" header="Đã nhận"><template #body="{ data }">{{ formatVND(data.received_amount) }}</template></Column>
             <Column field="transaction_id" header="Mã giao dịch"><template #body="{ data }">{{ data.transaction_id || '—' }}</template></Column>
-            <Column field="status" header="Trạng thái"><template #body="{ data }"><Tag :value="data.status === 'paid' ? 'Đã nhận' : data.status === 'review' ? 'Cần đối soát' : 'Đang chờ'" :severity="data.status === 'paid' ? 'success' : data.status === 'review' ? 'danger' : 'secondary'" /></template></Column>
+            <Column field="status" header="Trạng thái"><template #body="{ data }"><Tag :value="paymentRowStatusLabel(data.status)" :severity="paymentRowStatusSeverity(data.status)" /></template></Column>
             <Column field="paid_at" header="Nhận lúc"><template #body="{ data }">{{ formatDateTime(data.paid_at) }}</template></Column>
           </DataTable>
         </div>
@@ -634,6 +747,27 @@ async function revokeQuote() {
             <div><span>Số tiền trên lệnh</span><strong>{{ formatVND(receipt.order_amount) }}</strong></div>
             <div><span>Nhận lúc</span><strong>{{ formatDateTime(receipt.paid_at) }}</strong></div>
             <p v-if="receipt.reason">Lý do hệ thống: {{ receipt.reason }}</p>
+            <div v-if="canMutate" class="review-receipt-actions">
+              <Button
+                label="Chấp nhận"
+                icon="pi pi-check"
+                size="small"
+                severity="success"
+                :loading="resolvingReceiptId === receipt.id && resolvingAction === 'accept'"
+                :disabled="resolvingReceiptId !== null || quote.status === 'revoked'"
+                @click="requestResolveReview(receipt, 'accept')"
+              />
+              <Button
+                label="Bỏ qua"
+                icon="pi pi-times"
+                size="small"
+                severity="secondary"
+                outlined
+                :loading="resolvingReceiptId === receipt.id && resolvingAction === 'dismiss'"
+                :disabled="resolvingReceiptId !== null"
+                @click="requestResolveReview(receipt, 'dismiss')"
+              />
+            </div>
           </article>
         </div>
       </section>
@@ -720,6 +854,7 @@ async function revokeQuote() {
 .review-receipts article span { color: var(--app-text-muted); font-size: .75rem; }
 .review-receipts article strong { overflow-wrap: anywhere; }
 .review-receipts article p { grid-column: 1 / -1; margin: 0; color: var(--app-on-tint-danger); font-size: .82rem; }
+.review-receipt-actions { grid-column: 1 / -1; display: flex; flex-wrap: wrap; gap: var(--space-2); justify-content: flex-end; }
 @media (max-width: 1120px) {
   .form-layout, .preview-layout { grid-template-columns: 1fr; }
   .summary-card, .operations-card { position: static; order: -1; }

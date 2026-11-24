@@ -16,7 +16,8 @@ import { useCostVisibility } from '@/composables/useCostVisibility';
 import { ordersCsvHeaders, orderToCsvRow } from './ordersCsv';
 import { ordersApi } from '@/api/orders.api';
 import { ORDER_STATUSES, PAYMENT_STATUSES, ORDER_SOURCES } from '@/stores/lookup.store';
-import { formatVND, formatDate, formatDateTime } from '@/composables/useFormat';
+import { formatVND, formatDate, formatDateTime, ymdLocal } from '@/composables/useFormat';
+import { fetchAllPaginated } from '@/views/reports/reportHelpers';
 
 const router = useRouter();
 const route = useRoute();
@@ -66,12 +67,16 @@ function remaining(o: { total?: number | string | null; paid_amount?: number | s
 async function exportAll() {
   exporting.value = true;
   try {
-    const resp = await ordersApi.list({ per_page: 5000 });
+    const queryParams: Record<string, unknown> = { sort: 'id', order: 'desc', ...route.query };
+    delete queryParams.page;
+    delete queryParams.per_page;
+    delete queryParams._r;
+    const allOrders = await fetchAllPaginated(ordersApi.list, queryParams, 1000);
     // Nháp là đơn chưa hoàn thiện — không đưa vào CSV xuất.
-    const rows = resp.data
+    const rows = allOrders
       .filter((o) => o.status !== 'draft')
       .map((o) => orderToCsvRow(o, canViewCost.value));
-    const today = new Date().toISOString().slice(0, 10);
+    const today = ymdLocal(new Date());
     csv.downloadCsv(`vie-orders-${today}.csv`, ordersCsvHeaders(canViewCost.value), rows);
     notify.success('Đã xuất CSV', `${rows.length} dòng`);
   } catch (e) {
@@ -106,7 +111,7 @@ async function exportAll() {
       </Column>
       <Column field="code" header="Mã đơn" sortable>
         <template #body="{ data }">
-          <a v-if="data.status === 'draft'" class="link link-draft" @click="rowClick(data)">Nháp #{{ data.id }}</a>
+          <RouterLink v-if="data.status === 'draft'" :to="{ path: '/orders/new', query: { draft: String(data.id) } }" class="link link-draft">Nháp #{{ data.id }}</RouterLink>
           <RouterLink v-else :to="`/orders/${data.id}`" class="link">{{ data.code }}</RouterLink>
         </template>
       </Column>
@@ -152,10 +157,10 @@ async function exportAll() {
       <Column header="" :exportable="false" style="width: 100px">
         <template #body="{ data }">
           <template v-if="data.status === 'draft'">
-            <Button icon="pi pi-pencil" text rounded title="Tiếp tục nháp" @click="rowClick(data)" />
-            <Button icon="pi pi-trash" severity="danger" text rounded title="Xóa nháp" @click="deleteDraft(data)" />
+            <Button icon="pi pi-pencil" text rounded aria-label="Tiếp tục nháp" title="Tiếp tục nháp" @click="rowClick(data)" />
+            <Button icon="pi pi-trash" severity="danger" text rounded aria-label="Xóa nháp" title="Xóa nháp" @click="deleteDraft(data)" />
           </template>
-          <Button v-else icon="pi pi-eye" text rounded @click="rowClick(data)" />
+          <Button v-else icon="pi pi-eye" text rounded aria-label="Xem chi tiết" title="Xem chi tiết" @click="rowClick(data)" />
         </template>
       </Column>
     </DataTablePanel>

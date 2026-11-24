@@ -9,6 +9,7 @@ import Select from 'primevue/select';
 import MultiSelect from 'primevue/multiselect';
 import DatePicker from 'primevue/datepicker';
 import Button from 'primevue/button';
+import Message from 'primevue/message';
 import ProgressSpinner from 'primevue/progressspinner';
 import OverviewReport from './OverviewReport.vue';
 import ReceivableReport from './ReceivableReport.vue';
@@ -21,13 +22,19 @@ import { ordersApi } from '@/api/orders.api';
 import { paymentsApi } from '@/api/payments.api';
 import { reportsApi, type OrderExportRow } from '@/api/reports.api';
 import { useCsvExport } from '@/composables/useCsvExport';
-import { ymdLocal } from '@/composables/useFormat';
+import { useCostVisibility } from '@/composables/useCostVisibility';
+import { useAuthStore } from '@/stores/auth.store';
+import { decodeEntities, ymdLocal } from '@/composables/useFormat';
+import { countsAsRevenue, fetchAllPaginated } from './reportHelpers';
 import type { Order, Payment } from '@/types/order';
 
 const ui = useUIStore();
 const notify = useNotify();
 const lookup = useLookupStore();
 const csv = useCsvExport();
+const { canViewCost } = useCostVisibility();
+const auth = useAuthStore();
+const canExportDetailed = computed(() => auth.can('vie_view_all_orders'));
 const exporting = ref(false);
 
 const today = new Date();
@@ -39,6 +46,11 @@ const activeTab = ref('overview');
 const orders = ref<Order[]>([]);
 const payments = ref<Payment[]>([]);
 const loading = ref(false);
+const ordersForbidden = ref(false);
+const paymentsForbidden = ref(false);
+const ordersError = ref(false);
+const paymentsError = ref(false);
+let reloadSeq = 0;
 
 const selectedHotelIds = ref<number[]>([]);
 const selectedSalesUserIds = ref<number[]>([]);
@@ -83,40 +95,107 @@ function fmt(d: Date): string {
   return ymdLocal(d);
 }
 
+function isForbiddenError(err: unknown): boolean {
+  const e = err as { response?: { status?: number }; status?: number } | null;
+  return e?.response?.status === 403 || e?.status === 403;
+}
+
 async function reload() {
+  const reqId = ++reloadSeq;
   loading.value = true;
+  ordersForbidden.value = false;
+  paymentsForbidden.value = false;
+  ordersError.value = false;
+  paymentsError.value = false;
   try {
     const orderParams: Record<string, unknown> = {
       date_from: fmt(dateFrom.value),
       date_to: fmt(dateTo.value),
-      per_page: 10000,
     };
-    if (selectedSalesUserIds.value.length > 0) {
-      orderParams.sales_user_id = selectedSalesUserIds.value.join(',');
+    if (selectedSalesUserIds.value.length === 1) {
+      orderParams.sales_user_id = selectedSalesUserIds.value[0];
     }
     if (selectedSources.value.length > 0) {
       orderParams.source = selectedSources.value.join(',');
     }
-    const [oResp, pResp] = await Promise.all([
-      ordersApi.list(orderParams),
-      paymentsApi.list({
-        date_from: fmt(dateFrom.value),
-        date_to: fmt(dateTo.value),
-        per_page: 10000,
-      }),
+    const paymentParams: Record<string, unknown> = {
+      paid_at_from: fmt(dateFrom.value),
+      paid_at_to: fmt(dateTo.value),
+    };
+    if (selectedHotelIds.value.length > 0) {
+      paymentParams.hotel_ids = selectedHotelIds.value.join(',');
+    }
+
+    const [ordersRes, paymentsRes] = await Promise.allSettled([
+      fetchAllPaginated(ordersApi.list, orderParams, 1000),
+      fetchAllPaginated(paymentsApi.list, paymentParams, 1000),
     ]);
-    orders.value = oResp.data;
-    payments.value = pResp.data;
-  } catch (e) {
-    notify.apiError(e);
+    if (reqId !== reloadSeq) return;
+
+    if (ordersRes.status === 'fulfilled') {
+      orders.value = ordersRes.value;
+    } else {
+      orders.value = [];
+      if (isForbiddenError(ordersRes.reason)) {
+        ordersForbidden.value = true;
+      } else {
+        ordersError.value = true;
+        notify.apiError(ordersRes.reason);
+      }
+    }
+
+    if (paymentsRes.status === 'fulfilled') {
+      payments.value = paymentsRes.value;
+    } else {
+      payments.value = [];
+      if (isForbiddenError(paymentsRes.reason)) {
+        paymentsForbidden.value = true;
+      } else {
+        paymentsError.value = true;
+        notify.apiError(paymentsRes.reason);
+      }
+    }
   } finally {
-    loading.value = false;
+    if (reqId === reloadSeq) {
+      loading.value = false;
+    }
   }
 }
 
-// Client-side fallback filters (backend may not support all)
+type OrderWithHotelIds = Order & { hotel_ids?: number[] };
+type PaymentWithHotelIds = Payment & { hotel_ids?: number[] };
+
+function orderMatchesHotels(
+  o: OrderWithHotelIds,
+  selectedIdSet: Set<number>,
+  selectedNames: string[],
+): boolean {
+  if (Array.isArray(o.hotel_ids)) {
+    return o.hotel_ids.some((hid) => selectedIdSet.has(hid));
+  }
+  // TODO(backend): OrderRepository::attachItemAggregates chưa trả về hotel_ids[] (hoặc nhận filter hotel_ids);
+  // giữ fallback khớp chính xác tên trên danh sách đã tách cho đến khi backend bổ sung.
+  const raw = decodeEntities(o.hotel_names ?? '').trim();
+  if (!raw || selectedNames.length === 0) return false;
+  const tokens = raw.split(',').map((s) => s.trim()).filter(Boolean);
+  return selectedNames.some((name) => raw === name || tokens.includes(name));
+}
+
+const selectedHotelNames = computed(() =>
+  selectedHotelIds.value
+    .map((id) => lookup.hotelById(id)?.name)
+    .filter((n): n is string => Boolean(n))
+    .map((n) => decodeEntities(n).trim()),
+);
+
+// Client-side filters for fields backend /orders does not filter natively (hotel) or fallback.
 const filteredOrders = computed<Order[]>(() => {
   let out = orders.value;
+  if (selectedHotelIds.value.length > 0) {
+    const selectedIdSet = new Set(selectedHotelIds.value);
+    const names = selectedHotelNames.value;
+    out = out.filter((o) => orderMatchesHotels(o as OrderWithHotelIds, selectedIdSet, names));
+  }
   if (selectedSalesUserIds.value.length > 0) {
     const set = new Set(selectedSalesUserIds.value);
     out = out.filter((o) => o.sales_user_id !== null && set.has(o.sales_user_id));
@@ -128,13 +207,67 @@ const filteredOrders = computed<Order[]>(() => {
   return out;
 });
 
+const ordersById = computed(() => {
+  const map = new Map<number, OrderWithHotelIds>();
+  for (const o of orders.value) {
+    map.set(o.id, o as OrderWithHotelIds);
+  }
+  return map;
+});
+
+const filteredPayments = computed<Payment[]>(() => {
+  const from = fmt(dateFrom.value);
+  const to = fmt(dateTo.value);
+  const hasHotelFilter = selectedHotelIds.value.length > 0;
+  const selectedIdSet = new Set(selectedHotelIds.value);
+  const names = selectedHotelNames.value;
+  const hasSalesFilter = selectedSalesUserIds.value.length > 0;
+  const salesSet = new Set(selectedSalesUserIds.value);
+  const hasSourceFilter = selectedSources.value.length > 0;
+  const sourceSet = new Set(selectedSources.value);
+
+  return (payments.value as PaymentWithHotelIds[]).filter((p) => {
+    const payDate = (p.paid_at || p.created_at || '').slice(0, 10);
+    if (!payDate || payDate < from || payDate > to) return false;
+
+    if (hasHotelFilter) {
+      if (Array.isArray(p.hotel_ids)) {
+        if (!p.hotel_ids.some((hid) => selectedIdSet.has(hid))) return false;
+      } else {
+        const order = ordersById.value.get(p.order_id);
+        if (!order || !orderMatchesHotels(order, selectedIdSet, names)) return false;
+      }
+    }
+
+    if (hasSalesFilter) {
+      const salesUserId = p.sales_user_id !== undefined
+        ? p.sales_user_id
+        : ordersById.value.get(p.order_id)?.sales_user_id;
+      if (salesUserId == null || !salesSet.has(salesUserId)) return false;
+    }
+
+    if (hasSourceFilter) {
+      const source = p.source !== undefined
+        ? p.source
+        : ordersById.value.get(p.order_id)?.source;
+      if (!source || !sourceSet.has(source)) return false;
+    }
+
+    return true;
+  });
+});
+
+const activeFilteredOrdersCount = computed(() =>
+  filteredOrders.value.filter(countsAsRevenue).length,
+);
+
 let debounceTimer: ReturnType<typeof setTimeout> | null = null;
 function scheduleReload() {
   if (debounceTimer) clearTimeout(debounceTimer);
   debounceTimer = setTimeout(reload, 350);
 }
 
-watch([dateFrom, dateTo, selectedSalesUserIds, selectedSources], scheduleReload, { deep: true, immediate: false });
+watch([dateFrom, dateTo, selectedHotelIds, selectedSalesUserIds, selectedSources], scheduleReload, { deep: true, immediate: false });
 
 onMounted(async () => {
   ui.setBreadcrumb([{ label: 'Báo cáo' }]);
@@ -161,18 +294,21 @@ function bookingTypeLabel(t: string): string {
   return t;
 }
 
-const EXPORT_HEADERS = [
-  'Tháng', 'Ngày đặt hàng', 'Ngày tạo', 'Mã ĐH', 'Mã KH', 'Tên Khách Hàng',
-  'Số Điện Thoại', 'Nguồn khách hàng', 'Mã SP', 'Tên sản phẩm', 'Đơn vị',
-  'Nhóm sản phẩm', 'Số lượng', 'Giá bán', 'Phụ thu', 'Thành tiền',
-  'Số tiền Thanh Toán', 'Số tiền còn lại', 'CHI PHÍ GIÁ VỐN', 'LỢI NHUẬN',
-  'Hình Thức TT', 'Ngày thanh toán', 'Nguồn đơn hàng', 'Ngày đi', 'Ngày về',
-  'Tháng đi (sử dụng dịch vụ thực tế)', 'Ghi chú', 'Đối tác', 'Khách sạn ở đâu?',
-  'Mã đặt phòng', 'Số Hóa Đơn', 'Người bán', 'Thanh toán đối tác',
-  'Thanh toán cọc', 'Phần còn lại phải Thanh toán', 'Mã Voucher',
-];
+function exportHeaders(withCost: boolean): string[] {
+  return [
+    'Tháng', 'Ngày đặt hàng', 'Ngày tạo', 'Mã ĐH', 'Mã KH', 'Tên Khách Hàng',
+    'Số Điện Thoại', 'Nguồn khách hàng', 'Mã SP', 'Tên sản phẩm', 'Đơn vị',
+    'Nhóm sản phẩm', 'Số lượng', 'Giá bán', 'Phụ thu', 'Thành tiền',
+    'Số tiền Thanh Toán', 'Số tiền còn lại',
+    ...(withCost ? ['CHI PHÍ GIÁ VỐN', 'LỢI NHUẬN'] : []),
+    'Hình Thức TT', 'Ngày thanh toán', 'Nguồn đơn hàng', 'Ngày đi', 'Ngày về',
+    'Tháng đi (sử dụng dịch vụ thực tế)', 'Ghi chú', 'Đối tác', 'Khách sạn ở đâu?',
+    'Mã đặt phòng', 'Số Hóa Đơn', 'Người bán', 'Thanh toán đối tác',
+    'Thanh toán cọc', 'Phần còn lại phải Thanh toán', 'Mã Voucher',
+  ];
+}
 
-function rowToCells(r: OrderExportRow): unknown[] {
+function rowToCells(r: OrderExportRow, withCost: boolean): unknown[] {
   const note = [r.customer_note, r.internal_note].filter((s) => s && s.trim()).join(' | ');
   const hotelLoc = r.hotel_area || r.hotel_city || r.hotel_name || '';
   const voucher = r.voucher_code || r.coupon_code || '';
@@ -195,8 +331,7 @@ function rowToCells(r: OrderExportRow): unknown[] {
     r.item_total,
     r.order_paid,
     r.order_outstanding,
-    r.item_cost,
-    r.item_profit,
+    ...(withCost ? [r.item_cost, r.item_profit] : []),
     r.pay_methods,
     fmtVNDate(r.pay_last_at),
     r.order_source,
@@ -217,7 +352,7 @@ function rowToCells(r: OrderExportRow): unknown[] {
 }
 
 async function exportDetailed() {
-  if (exporting.value) return;
+  if (exporting.value || !canExportDetailed.value) return;
   exporting.value = true;
   try {
     const resp = await reportsApi.ordersExport({
@@ -227,9 +362,10 @@ async function exportDetailed() {
       sales_user_ids: selectedSalesUserIds.value.length > 0 ? selectedSalesUserIds.value : undefined,
       sources:   selectedSources.value.length > 0 ? selectedSources.value : undefined,
     });
-    const rows = resp.data.map(rowToCells);
+    const withCost = canViewCost.value;
+    const rows = resp.data.map((r) => rowToCells(r, withCost));
     const filename = `vie-orders-${fmt(dateFrom.value)}_${fmt(dateTo.value)}.csv`;
-    csv.downloadCsv(filename, EXPORT_HEADERS, rows);
+    csv.downloadCsv(filename, exportHeaders(withCost), rows);
     notify.success('Xuất CSV', `${resp.data.length} dòng`);
   } catch (e) {
     notify.apiError(e);
@@ -266,6 +402,7 @@ async function exportDetailed() {
         </div>
         <Button label="Áp dụng" icon="pi pi-refresh" @click="reload" :loading="loading" />
         <Button
+          v-if="canExportDetailed"
           label="Xuất CSV chi tiết"
           icon="pi pi-download"
           severity="secondary"
@@ -319,9 +456,15 @@ async function exportDetailed() {
       <ProgressSpinner style="width: 24px; height: 24px" />
       <span>Đang tổng hợp dữ liệu...</span>
     </div>
-    <p v-else class="data-summary">
-      Đang xem <strong>{{ filteredOrders.length }}</strong> đơn hàng và
-      <strong>{{ payments.length }}</strong> giao dịch trong khoảng đã chọn.
+    <p v-else-if="!ordersForbidden && !ordersError && !paymentsForbidden && !paymentsError" class="data-summary">
+      Đang xem <strong>{{ activeFilteredOrdersCount }}</strong> đơn hàng ({{ filteredOrders.length }} gồm nháp/hủy) và
+      <strong>{{ filteredPayments.length }}</strong> giao dịch trong khoảng đã chọn.
+    </p>
+    <p v-else-if="!ordersForbidden && !ordersError" class="data-summary">
+      Đang xem <strong>{{ activeFilteredOrdersCount }}</strong> đơn hàng ({{ filteredOrders.length }} gồm nháp/hủy) trong khoảng đã chọn.
+    </p>
+    <p v-else-if="!paymentsForbidden && !paymentsError" class="data-summary">
+      Đang xem <strong>{{ filteredPayments.length }}</strong> giao dịch trong khoảng đã chọn.
     </p>
 
     <Tabs v-model:value="activeTab">
@@ -335,6 +478,8 @@ async function exportDetailed() {
           <OverviewReport
             v-if="activeTab === 'overview'"
             :orders="filteredOrders"
+            :orders-restricted="ordersForbidden"
+            :orders-error="ordersError"
             :date-from="fmt(dateFrom)"
             :date-to="fmt(dateTo)"
             :hotel-ids="selectedHotelIds"
@@ -343,10 +488,22 @@ async function exportDetailed() {
           />
         </TabPanel>
         <TabPanel value="receivable">
-          <ReceivableReport v-if="activeTab === 'receivable'" :orders="filteredOrders" />
+          <Message v-if="ordersForbidden" severity="info" :closable="false">
+            Bạn không có quyền xem dữ liệu đơn hàng nên không thể hiển thị báo cáo công nợ.
+          </Message>
+          <Message v-else-if="ordersError" severity="warn" :closable="false">
+            Không tải được dữ liệu đơn hàng cho báo cáo công nợ.
+          </Message>
+          <ReceivableReport v-else-if="activeTab === 'receivable'" :orders="filteredOrders" />
         </TabPanel>
         <TabPanel value="received-cash">
-          <ReceivedCashReport v-if="activeTab === 'received-cash'" :payments="payments" />
+          <Message v-if="paymentsForbidden" severity="info" :closable="false">
+            Bạn không có quyền xem dữ liệu giao dịch thanh toán nên không thể hiển thị báo cáo thực thu.
+          </Message>
+          <Message v-else-if="paymentsError" severity="warn" :closable="false">
+            Không tải được dữ liệu giao dịch cho báo cáo thực thu.
+          </Message>
+          <ReceivedCashReport v-else-if="activeTab === 'received-cash'" :payments="filteredPayments" />
         </TabPanel>
       </TabPanels>
     </Tabs>

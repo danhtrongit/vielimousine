@@ -29,13 +29,21 @@ const persisted = loadPersisted();
 export const useUIStore = defineStore('ui', {
   state: () => ({
     sidebarCollapsed: persisted.sidebarCollapsed ?? false,
+    autoCollapsed: false,
     theme: (persisted.theme ?? 'light') as ThemeMode,
     breadcrumb: [] as BreadcrumbItem[],
   }),
+  getters: {
+    effectiveSidebarCollapsed: (s): boolean => s.sidebarCollapsed || s.autoCollapsed,
+  },
   actions: {
     toggleSidebar() {
+      if (this.autoCollapsed) return;
       this.sidebarCollapsed = !this.sidebarCollapsed;
       this.persist();
+    },
+    setAutoCollapsed(collapsed: boolean) {
+      this.autoCollapsed = collapsed;
     },
     setBreadcrumb(items: BreadcrumbItem[]) {
       this.breadcrumb = items;

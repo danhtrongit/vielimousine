@@ -6,9 +6,10 @@ import DataTable from 'primevue/datatable';
 import Column from 'primevue/column';
 import Button from 'primevue/button';
 import { useCsvExport } from '@/composables/useCsvExport';
-import { formatVND } from '@/composables/useFormat';
+import { formatVND, ymdLocal } from '@/composables/useFormat';
 import { useNotify } from '@/composables/useNotify';
 import { useLookupStore } from '@/stores/lookup.store';
+import { countsAsRevenue } from './reportHelpers';
 import type { Order } from '@/types/order';
 
 const props = defineProps<{ orders: Order[] }>();
@@ -19,7 +20,7 @@ const lookup = useLookupStore();
 const aggregated = computed(() => {
   const map = new Map<number, { sales_user_id: number; orders: number; revenue: number; paid: number }>();
   for (const o of props.orders) {
-    if (o.status === 'cancelled' || o.sales_user_id === null) continue;
+    if (!countsAsRevenue(o) || o.sales_user_id === null) continue;
     const uid = o.sales_user_id;
     if (!map.has(uid)) {
       map.set(uid, { sales_user_id: uid, orders: 0, revenue: 0, paid: 0 });
@@ -52,7 +53,7 @@ const chartOptions = {
 function exportCsv() {
   try {
     csv.downloadCsv(
-      `vie-by-sales-${new Date().toISOString().slice(0, 10)}.csv`,
+      `vie-by-sales-${ymdLocal(new Date())}.csv`,
       ['Nhân viên', 'Email', 'Số đơn', 'Doanh thu', 'Đã thu'],
       aggregated.value.map((r) => {
         const u = lookup.userById(r.sales_user_id);
@@ -92,7 +93,7 @@ function exportCsv() {
             </template>
           </Column>
           <Column field="orders" header="Số đơn" sortable />
-          <Column header="Doanh thu" sortable>
+          <Column field="revenue" header="Doanh thu" sortable>
             <template #body="{ data }">{{ formatVND(data.revenue) }}</template>
           </Column>
           <Column header="Đã thu">

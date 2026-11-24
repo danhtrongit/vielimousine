@@ -31,7 +31,13 @@ const sizePx = computed(() => ({ sm: 96, md: 160, lg: 240 }[props.size] ?? 96));
     class="thumb"
     :class="{ selected, clickable, missing: !item }"
     :style="{ width: sizePx + 'px', height: sizePx + 'px' }"
+    :tabindex="clickable ? 0 : undefined"
+    :role="clickable ? 'button' : undefined"
+    :aria-pressed="clickable ? selected : undefined"
+    :aria-label="clickable ? (item?.alt || item?.title || 'Chọn ảnh') : undefined"
     @click.stop="clickable && emit('click')"
+    @keydown.enter.prevent="clickable && emit('click')"
+    @keydown.space.prevent="clickable && emit('click')"
   >
     <img v-if="item" :src="src" :alt="item.alt || item.title" loading="lazy" />
     <div v-else class="placeholder"><i class="pi pi-image" /></div>
@@ -61,6 +67,7 @@ const sizePx = computed(() => ({ sm: 96, md: 160, lg: 240 }[props.size] ?? 96));
 }
 .thumb.clickable { cursor: pointer; }
 .thumb.clickable:hover { border-color: var(--p-primary-color); }
+.thumb.clickable:focus-visible { outline: 2px solid var(--p-primary-color); outline-offset: 2px; }
 .thumb.selected { border-color: var(--p-primary-color); box-shadow: 0 0 0 2px var(--p-primary-200); }
 .thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
 .placeholder {

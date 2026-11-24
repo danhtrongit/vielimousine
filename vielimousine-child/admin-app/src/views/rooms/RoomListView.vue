@@ -54,6 +54,14 @@ function openCreate() {
 async function submitCreate() {
   if (!form.value.hotel_id) { notify.warn('Vui lòng chọn khách sạn'); return; }
   if (!form.value.name.trim()) { notify.warn('Vui lòng nhập tên phòng'); return; }
+  if (form.value.included_adults > form.value.max_adults) {
+    notify.warn('Số người lớn gồm trong giá không được vượt quá số người lớn tối đa');
+    return;
+  }
+  if (form.value.free_children_count > form.value.max_children) {
+    notify.warn('Số bé miễn phí không được vượt quá số trẻ em tối đa');
+    return;
+  }
   creating.value = true;
   try {
     const resp = await roomsApi.create({
@@ -232,7 +240,7 @@ function hotelName(hotelId: number): string {
 }
 .room-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
 .room-thumb-empty { color: var(--p-text-muted-color); font-size: 1.4rem; }
-.room-cap { display: flex; flex-direction: column; gap: 0.2rem; font-size: 0.85rem; color: #4b5563; }
+.room-cap { display: flex; flex-direction: column; gap: 0.2rem; font-size: 0.85rem; color: var(--p-text-muted-color); }
 .room-cap > span { display: inline-flex; align-items: center; gap: 0.35rem; }
 .room-cap .pi { color: var(--p-primary-color); font-size: 0.85rem; }
 </style>

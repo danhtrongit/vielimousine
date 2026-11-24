@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue';
+import { computed, onMounted, ref, watch } from 'vue';
 import { useRoute } from 'vue-router';
+import Button from 'primevue/button';
 import Card from 'primevue/card';
 import DataTable from 'primevue/datatable';
 import Column from 'primevue/column';
@@ -22,27 +23,52 @@ const notify = useNotify();
 const customer = ref<CustomerListItem | null>(null);
 const orders = ref<Order[]>([]);
 const loading = ref(true);
+const loadError = ref(false);
+const ordersError = ref(false);
 
 const id = computed(() => Number(route.params.id));
 
-onMounted(async () => {
+async function load() {
+  loading.value = true;
+  loadError.value = false;
+  ordersError.value = false;
+  if (!id.value || Number.isNaN(id.value)) {
+    customer.value = null;
+    orders.value = [];
+    loadError.value = true;
+    loading.value = false;
+    return;
+  }
   try {
-    const [cResp, oResp] = await Promise.all([
-      customersApi.get(id.value),
-      ordersApi.list({ customer_id: id.value, per_page: 50, sort: 'created_at', order: 'desc' }),
-    ]);
+    const cResp = await customersApi.get(id.value);
     customer.value = cResp.data;
-    orders.value = oResp.data;
     ui.setBreadcrumb([
       { label: 'Khách hàng', to: '/customers' },
       { label: cResp.data.name },
     ]);
   } catch (e) {
-    notify.apiError(e);
+    customer.value = null;
+    orders.value = [];
+    loadError.value = true;
+    notify.apiError(e, 'Không tải được khách hàng');
+    loading.value = false;
+    return;
+  }
+
+  try {
+    const oResp = await ordersApi.list({ customer_id: id.value, per_page: 50, sort: 'created_at', order: 'desc' });
+    orders.value = oResp.data;
+  } catch (e) {
+    orders.value = [];
+    ordersError.value = true;
+    notify.apiError(e, 'Không tải được lịch sử đơn hàng');
   } finally {
     loading.value = false;
   }
-});
+}
+
+onMounted(load);
+watch(id, load);
 </script>
 
 <template>
@@ -67,10 +93,15 @@ onMounted(async () => {
     </Card>
 
     <h3 class="section-title">Lịch sử đơn hàng</h3>
+    <p v-if="ordersError" class="orders-error" role="alert">Không tải được danh sách đơn hàng của khách này.</p>
     <DataTable :value="orders" data-key="id" :empty-message="'Chưa có đơn'">
       <Column field="code" header="Mã">
         <template #body="{ data }">
-          <RouterLink :to="`/orders/${data.id}`">{{ data.code }}</RouterLink>
+          <RouterLink
+            v-if="data.status === 'draft'"
+            :to="{ path: '/orders/new', query: { draft: String(data.id) } }"
+          >{{ data.code || `Nháp #${data.id}` }}</RouterLink>
+          <RouterLink v-else :to="`/orders/${data.id}`">{{ data.code || `#${data.id}` }}</RouterLink>
         </template>
       </Column>
       <Column field="checkin" header="Check-in">
@@ -90,10 +121,21 @@ onMounted(async () => {
       </Column>
     </DataTable>
   </div>
+  <div v-else class="error-state" role="alert">
+    <p class="error-message">Không tải được hồ sơ khách hàng.</p>
+    <div class="error-actions">
+      <Button label="Thử lại" icon="pi pi-refresh" @click="load" />
+      <RouterLink to="/customers" class="back-link">Về danh sách khách hàng</RouterLink>
+    </div>
+  </div>
 </template>
 
 <style scoped>
 .loading { display: grid; place-items: center; min-height: 60vh; }
+.error-state { display: grid; place-items: center; min-height: 40vh; gap: 0.75rem; text-align: center; }
+.error-message, .orders-error { color: var(--p-red-600); font-weight: 500; margin: 0 0 0.75rem; }
+.error-actions { display: flex; gap: 0.5rem; align-items: center; }
+.back-link { display: inline-flex; align-items: center; padding: 0.45rem 0.9rem; border-radius: 0.375rem; border: 1px solid var(--p-surface-300); color: var(--p-text-color); text-decoration: none; font-size: 0.9rem; }
 .info-card { margin-bottom: 1.5rem; }
 .kv-grid { display: grid; grid-template-columns: repeat(2, 1fr); gap: 0.75rem 1.5rem; }
 .kv { display: flex; gap: 0.5rem; font-size: 0.95rem; }

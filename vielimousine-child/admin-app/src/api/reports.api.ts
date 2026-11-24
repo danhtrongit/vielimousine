@@ -6,6 +6,8 @@ export interface ByHotelRow {
   hotel_name: string;
   orders: number;
   revenue: number;
+  revenue_gross?: number;
+  revenue_net?: number;
   cost: number;
   profit: number;
 }
@@ -30,10 +32,10 @@ export interface OrderExportRow {
   invoice_number: string;
   voucher_code: string;
   coupon_code: string;
-  order_total: number;
-  order_paid: number;
-  order_outstanding: number;
-  order_discount: number;
+  order_total: number | null;
+  order_paid: number | null;
+  order_outstanding: number | null;
+  order_discount: number | null;
   customer_note: string;
   internal_note: string;
   sales_user_id: number | null;
@@ -60,8 +62,12 @@ export interface OrderExportRow {
   supplier_booking_code: string;
   pay_methods: string;
   pay_last_at: string | null;
-  pay_deposit_sum: number;
-  pay_payment_sum: number;
+  pay_deposit_sum: number | null;
+  pay_payment_sum: number | null;
+  item_index?: number;
+  is_first_item_of_order?: boolean;
+  item_gross?: number;
+  item_discount?: number;
 }
 
 export const reportsApi = {

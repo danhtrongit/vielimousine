@@ -47,7 +47,7 @@ onMounted(() => {
       </Column>
       <Column header="" style="width: 60px">
         <template #body="{ data }">
-          <Button icon="pi pi-eye" text rounded @click="router.push(`/customers/${data.id}`)" />
+          <Button icon="pi pi-eye" text rounded aria-label="Xem hồ sơ khách hàng" title="Xem chi tiết" @click="router.push(`/customers/${data.id}`)" />
         </template>
       </Column>
     </DataTablePanel>

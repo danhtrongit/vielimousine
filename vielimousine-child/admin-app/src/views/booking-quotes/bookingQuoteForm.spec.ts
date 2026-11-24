@@ -38,4 +38,17 @@ describe('booking quote form helpers', () => {
     expect(validateQuote(quote)).toEqual([]);
     expect(validateQuote(quote, true)).toContain('Vui lòng nhập tên khách hàng hoặc tên đoàn.');
   });
+
+  it('validates discount against subtotalOverride when lines are empty on new quotes', () => {
+    const quote = createDefaultQuote();
+    quote.items = [{
+      room_id: 9, booking_type: 'room', checkin: '2026-09-25', checkout: '2026-09-27',
+      adults: 2, child_ages: [], user_rooms: 1,
+    }];
+    quote.lines = [];
+    quote.discount = 200_000;
+    expect(validateQuote(quote, false, 5_000_000)).toEqual([]);
+    quote.discount = 6_000_000;
+    expect(validateQuote(quote, false, 5_000_000)).toContain('Giảm giá không được vượt quá tạm tính.');
+  });
 });

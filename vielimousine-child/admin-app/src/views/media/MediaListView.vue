@@ -25,6 +25,7 @@ const page = ref(1);
 const totalPages = ref(1);
 
 const uploadVisible = ref(false);
+const detailVisible = ref(false);
 const detail = ref<MediaItem | null>(null);
 const detailLoading = ref(false);
 const savingDetail = ref(false);
@@ -61,6 +62,8 @@ async function loadPage(p: number, replace = false) {
 }
 
 async function openDetail(id: number) {
+  detailVisible.value = true;
+  detail.value = null;
   detailLoading.value = true;
   try {
     const resp = await mediaApi.get(id);
@@ -71,6 +74,7 @@ async function openDetail(id: number) {
       caption: resp.data.caption,
     };
   } catch (e) {
+    detailVisible.value = false;
     notify.apiError(e);
   } finally {
     detailLoading.value = false;
@@ -78,6 +82,7 @@ async function openDetail(id: number) {
 }
 
 function closeDetail() {
+  detailVisible.value = false;
   detail.value = null;
 }
 
@@ -117,7 +122,7 @@ async function doDelete(id: number) {
   try {
     await mediaApi.delete(id);
     items.value = items.value.filter((i) => i.id !== id);
-    detail.value = null;
+    closeDetail();
     notify.success('Đã xóa ảnh.');
   } catch (e) {
     notify.apiError(e);
@@ -173,11 +178,11 @@ function formatBytes(n: number): string {
     </Dialog>
 
     <Dialog
-      :visible="!!detail"
+      :visible="detailVisible"
       modal
       :header="detail?.title || 'Chi tiết ảnh'"
       :style="{ width: '720px', maxWidth: '95vw' }"
-      @update:visible="closeDetail"
+      @update:visible="(v) => !v && closeDetail()"
     >
       <div v-if="detailLoading" class="loading-detail"><ProgressSpinner /></div>
       <div v-else-if="detail" class="detail">

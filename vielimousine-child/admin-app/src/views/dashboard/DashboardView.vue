@@ -1,5 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue';
+import Button from 'primevue/button';
 import Chart from 'primevue/chart';
 import PageHeader from '@/components/PageHeader.vue';
 import StatCard from '@/components/StatCard.vue';
@@ -7,49 +8,98 @@ import SectionCard from '@/components/SectionCard.vue';
 import LoadingState from '@/components/LoadingState.vue';
 import { ordersApi } from '@/api/orders.api';
 import { paymentsApi } from '@/api/payments.api';
+import { useAuthStore } from '@/stores/auth.store';
 import { useUIStore } from '@/stores/ui.store';
+import { useNotify } from '@/composables/useNotify';
 import { formatVND, ymdLocal } from '@/composables/useFormat';
+import { countsAsActiveOrder, countsAsRevenue, fetchAllPaginated, netPaidFromPayments } from '@/views/reports/reportHelpers';
 import type { Order, Payment } from '@/types/order';
 
 const orders30d = ref<Order[]>([]);
 const payments30d = ref<Payment[]>([]);
 const loading = ref(true);
+const ordersLoaded = ref(false);
+const paymentsLoaded = ref(false);
+const loadError = ref(false);
 
 const ui = useUIStore();
+const auth = useAuthStore();
+const notify = useNotify();
 ui.setBreadcrumb([{ label: 'Tổng quan' }]);
+
+const canViewPayments = computed(() => auth.can('vie_view_all_orders'));
 
 const today = new Date();
 const todayStr = ymdLocal(today);
 const thirtyDaysAgo = ymdLocal(new Date(today.getTime() - 30 * 24 * 3600 * 1000));
 
-onMounted(async () => {
+function isForbiddenError(reason: unknown): boolean {
+  const err = reason as { response?: { status?: number }; status?: number } | null;
+  return err?.response?.status === 403 || err?.status === 403;
+}
+
+async function load() {
+  loading.value = true;
+  loadError.value = false;
+  ordersLoaded.value = false;
+  paymentsLoaded.value = false;
   try {
-    const [ordersResp, paymentsResp] = await Promise.all([
-      ordersApi.list({ date_from: thirtyDaysAgo, date_to: todayStr, per_page: 200 }),
-      paymentsApi.list({ date_from: thirtyDaysAgo, date_to: todayStr, per_page: 500 }),
-    ]);
-    orders30d.value = ordersResp.data;
-    payments30d.value = paymentsResp.data;
+    const ordersPromise = fetchAllPaginated(ordersApi.list, {
+      date_from: thirtyDaysAgo,
+      date_to: todayStr,
+    }, 1000);
+
+    const paymentsPromise = canViewPayments.value
+      ? fetchAllPaginated(paymentsApi.list, {
+          date_from: thirtyDaysAgo,
+          date_to: todayStr,
+        }, 1000)
+      : Promise.resolve<Payment[] | null>(null);
+
+    const [ordersRes, paymentsRes] = await Promise.allSettled([ordersPromise, paymentsPromise]);
+
+    if (ordersRes.status === 'fulfilled') {
+      orders30d.value = ordersRes.value;
+      ordersLoaded.value = true;
+    } else {
+      orders30d.value = [];
+      loadError.value = true;
+      notify.apiError(ordersRes.reason, 'Không tải được dữ liệu tổng quan');
+    }
+
+    if (paymentsRes.status === 'fulfilled') {
+      if (paymentsRes.value !== null) {
+        payments30d.value = paymentsRes.value;
+        paymentsLoaded.value = true;
+      } else {
+        payments30d.value = [];
+        paymentsLoaded.value = false;
+      }
+    } else {
+      payments30d.value = [];
+      paymentsLoaded.value = false;
+      if (!isForbiddenError(paymentsRes.reason)) {
+        notify.apiError(paymentsRes.reason, 'Không tải được dữ liệu thanh toán');
+      }
+    }
   } finally {
     loading.value = false;
   }
-});
+}
+
+onMounted(load);
 
 const todayOrdersCount = computed(() =>
-  orders30d.value.filter((o) => o.created_at.startsWith(todayStr)).length,
+  orders30d.value.filter((o) => countsAsActiveOrder(o) && o.created_at.startsWith(todayStr)).length,
 );
 
 const revenue30d = computed(() =>
   orders30d.value
-    .filter((o) => o.status !== 'cancelled')
+    .filter(countsAsRevenue)
     .reduce((sum, o) => sum + (o.total ?? 0), 0),
 );
 
-const paid30d = computed(() =>
-  payments30d.value
-    .filter((p) => p.type === 'payment' || p.type === 'deposit')
-    .reduce((sum, p) => sum + (p.amount ?? 0), 0),
-);
+const paid30d = computed(() => netPaidFromPayments(payments30d.value));
 
 const confirmedCount = computed(() =>
   orders30d.value.filter((o) => o.status === 'confirmed' || o.status === 'completed').length,
@@ -73,7 +123,7 @@ const chartData = computed(() => {
     buckets[d] = 0;
   }
   for (const o of orders30d.value) {
-    if (o.status === 'cancelled') continue;
+    if (!countsAsRevenue(o)) continue;
     const d = o.created_at.slice(0, 10);
     if (buckets[d] !== undefined) buckets[d] += o.total;
   }
@@ -152,6 +202,11 @@ const chartOptions = computed(() => {
 
     <LoadingState v-if="loading" variant="skeleton-cards" :rows="3" />
 
+    <div v-else-if="loadError && !ordersLoaded" class="error-state" role="alert">
+      <p class="error-message">Không tải được dữ liệu tổng quan.</p>
+      <Button label="Thử lại" icon="pi pi-refresh" @click="load" />
+    </div>
+
     <template v-else>
       <div class="kpi-grid">
         <StatCard
@@ -169,9 +224,10 @@ const chartOptions = computed(() => {
           accent="info"
         />
         <StatCard
+          v-if="paymentsLoaded"
           label="Đã thu 30 ngày"
           :value="formatVND(paid30d)"
-          sub="deposit + payment"
+          sub="thực thu (đã trừ hoàn/hủy)"
           icon="pi pi-wallet"
           accent="success"
         />
@@ -202,4 +258,6 @@ const chartOptions = computed(() => {
   gap: var(--space-4);
 }
 .chart-wrap { height: 320px; }
+.error-state { display: grid; place-items: center; min-height: 220px; gap: var(--space-3); text-align: center; }
+.error-message { color: var(--p-red-600); font-weight: 500; margin: 0; }
 </style>

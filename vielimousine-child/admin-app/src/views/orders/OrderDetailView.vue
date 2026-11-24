@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, ref, computed } from 'vue';
+import { onMounted, ref, computed, watch } from 'vue';
 import { useRoute } from 'vue-router';
 import Card from 'primevue/card';
 import Tabs from 'primevue/tabs';
@@ -35,6 +35,7 @@ const ui = useUIStore();
 const notify = useNotify();
 const auth = useAuthStore();
 const canManageOrders = computed(() => auth.can('vie_manage_orders'));
+const canManagePayments = computed(() => auth.can('vie_manage_payments'));
 const canPrintInvoice = computed(() => auth.can('vie_print_order'));
 const { canViewCost } = useCostVisibility();
 
@@ -49,6 +50,7 @@ function onInvoiceAssigned() {
 
 const order = ref<OrderDetail | null>(null);
 const loading = ref(true);
+const loadError = ref(false);
 const orderId = computed(() => Number(route.params.id));
 
 function locationAddress(loc: Record<string, unknown> | null | undefined): string {
@@ -79,7 +81,7 @@ const cancelling = ref(false);
 
 function openCancelDialog() {
   cancelReason.value = '';
-  cancelRefundAmount.value = order.value?.paid_amount ?? 0;
+  cancelRefundAmount.value = canManagePayments.value ? (order.value?.paid_amount ?? 0) : 0;
   cancelDialog.value = true;
 }
 
@@ -89,6 +91,13 @@ const saving = ref(false);
 
 async function load() {
   loading.value = true;
+  loadError.value = false;
+  if (!orderId.value || Number.isNaN(orderId.value)) {
+    order.value = null;
+    loadError.value = true;
+    loading.value = false;
+    return;
+  }
   try {
     const resp = await ordersApi.get(orderId.value);
     order.value = resp.data;
@@ -99,6 +108,8 @@ async function load() {
       { label: order.value.code ?? '' },
     ]);
   } catch (e) {
+    order.value = null;
+    loadError.value = true;
     notify.apiError(e, 'Không tải được đơn hàng');
   } finally {
     loading.value = false;
@@ -106,13 +117,14 @@ async function load() {
 }
 
 onMounted(load);
+watch(orderId, load);
 
 async function doCancel() {
   if (!cancelReason.value.trim()) {
     notify.warn('Vui lòng nhập lý do hủy');
     return;
   }
-  const refund = Math.max(0, Math.floor(cancelRefundAmount.value || 0));
+  const refund = canManagePayments.value ? Math.max(0, Math.floor(cancelRefundAmount.value || 0)) : 0;
   const paid = order.value?.paid_amount ?? 0;
   if (refund > paid) {
     notify.warn('Số tiền hoàn không được vượt quá số đã thanh toán');
@@ -136,6 +148,13 @@ async function doCancel() {
 async function addPayment() {
   if (paymentForm.value.amount <= 0) {
     notify.warn('Số tiền phải > 0');
+    return;
+  }
+  if (
+    (paymentForm.value.type === 'refund' || paymentForm.value.type === 'void') &&
+    paymentForm.value.amount > (order.value?.paid_amount ?? 0)
+  ) {
+    notify.warn('Số tiền hoàn/hủy không được vượt quá số đã thanh toán');
     return;
   }
   saving.value = true;
@@ -326,7 +345,7 @@ async function doTransition(target: 'confirmed' | 'completed' | 'no_show', confi
           icon="pi pi-wallet"
           severity="success"
           @click="paymentDialog = true"
-          :disabled="order.status === 'cancelled'"
+          :disabled="order.status === 'cancelled' || order.status === 'draft'"
         />
       </Can>
       <Button
@@ -574,15 +593,17 @@ async function doTransition(target: 'confirmed' | 'completed' | 'no_show', confi
     <Dialog v-model:visible="cancelDialog" header="Hủy đơn hàng" :modal="true" :style="{ width: '480px' }">
       <div class="dialog-content">
         <p>Bạn có chắc muốn hủy đơn <strong>{{ order.code }}</strong>?</p>
-        <p class="muted">Đã thanh toán: <strong>{{ formatVND(order.paid_amount) }}</strong>. Nhập số tiền cần hoàn cho khách (có thể để 0).</p>
+        <p v-if="canManagePayments" class="muted">Đã thanh toán: <strong>{{ formatVND(order.paid_amount) }}</strong>. Nhập số tiền cần hoàn cho khách (có thể để 0).</p>
+        <p v-else class="muted">Đã thanh toán: <strong>{{ formatVND(order.paid_amount) }}</strong>.</p>
         <div class="field">
           <label>Lý do hủy <span class="required-mark">*</span></label>
           <Textarea v-model="cancelReason" rows="3" autoResize />
         </div>
-        <div class="field">
+        <div v-if="canManagePayments" class="field">
           <label>Số tiền hoàn (VND)</label>
           <InputNumber v-model="cancelRefundAmount" :min="0" :max="order.paid_amount" :step="10000" show-buttons fluid />
         </div>
+        <p v-else class="muted">Hoàn tiền do kế toán/quản trị xử lý.</p>
       </div>
       <template #footer>
         <Button label="Đóng" severity="secondary" text @click="cancelDialog = false" />
@@ -631,17 +652,17 @@ async function doTransition(target: 'confirmed' | 'completed' | 'no_show', confi
           <small v-if="paymentForm.amount > 0" class="muted">≈ {{ formatVND(paymentForm.amount) }}</small>
         </div>
         <div class="field">
-          <label>Mã giao dịch (tùy chọn)</label>
-          <input type="text" v-model="paymentForm.transaction_id" />
+          <label for="payment-txn-id">Mã giao dịch (tùy chọn)</label>
+          <InputText id="payment-txn-id" v-model="paymentForm.transaction_id" fluid />
         </div>
         <div class="field">
-          <label>Ghi chú</label>
-          <Textarea v-model="paymentForm.note" rows="2" />
+          <label for="payment-note">Ghi chú</label>
+          <Textarea id="payment-note" v-model="paymentForm.note" rows="2" />
         </div>
       </div>
       <template #footer>
         <Button label="Đóng" severity="secondary" text @click="paymentDialog = false" />
-        <Button label="Lưu" :loading="saving" @click="addPayment" />
+        <Button label="Lưu" :loading="saving" :disabled="saving" @click="addPayment" />
       </template>
     </Dialog>
 
@@ -652,10 +673,20 @@ async function doTransition(target: 'confirmed' | 'completed' | 'no_show', confi
       @assigned="onInvoiceAssigned"
     />
   </div>
+  <div v-else class="error-state" role="alert">
+    <p class="error-message">Không tải được thông tin đơn hàng.</p>
+    <div class="actions-row">
+      <Button label="Thử lại" icon="pi pi-refresh" @click="load" />
+      <RouterLink to="/orders" class="back-link">Về danh sách đơn</RouterLink>
+    </div>
+  </div>
 </template>
 
 <style scoped>
 .loading { display: grid; place-items: center; min-height: 60vh; }
+.error-state { display: grid; place-items: center; min-height: 40vh; gap: 0.75rem; text-align: center; }
+.error-message { color: var(--p-red-600); font-weight: 500; margin: 0; }
+.back-link { display: inline-flex; align-items: center; padding: 0.45rem 0.9rem; border-radius: 0.375rem; border: 1px solid var(--p-surface-300); color: var(--p-text-color); text-decoration: none; font-size: 0.9rem; }
 .header-tags { display: flex; gap: 0.5rem; margin: -0.75rem 0 1.25rem; }
 .summary-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(280px, 1fr)); gap: 1rem; margin-bottom: 1.5rem; }
 .kv { display: flex; justify-content: space-between; padding: 0.35rem 0; font-size: 0.9rem; }

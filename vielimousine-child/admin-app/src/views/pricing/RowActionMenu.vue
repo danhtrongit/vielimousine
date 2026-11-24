@@ -14,11 +14,16 @@ const props = defineProps<{
   dateTo: string;
   // Label to show in menu header
   rowLabel: string;
+  resetLabel?: string;
+  resetHint?: string;
+  resetIcon?: string;
+  canReopen?: boolean;
 }>();
 
 const emit = defineEmits<{
   (e: 'apply-range', payload: { value: number; from: string; to: string; weekdays: number[] | null }): void;
   (e: 'reset'): void;
+  (e: 'reopen'): void;
 }>();
 
 const popover = ref();
@@ -29,11 +34,16 @@ const applyTo = ref<Date>(new Date());
 const weekendOnly = ref(false);
 const weekdayOnly = ref(false);
 
+function parseYmd(s: string): Date {
+  const [y, m, d] = s.split('-').map(Number);
+  return new Date(y || 1970, (m || 1) - 1, d || 1);
+}
+
 function open(e: Event) {
   mode.value = 'menu';
   applyValue.value = props.currentValue;
-  applyFrom.value = new Date(props.dateFrom);
-  applyTo.value = new Date(props.dateTo);
+  applyFrom.value = parseYmd(props.dateFrom);
+  applyTo.value = parseYmd(props.dateTo);
   weekendOnly.value = false;
   weekdayOnly.value = false;
   popover.value?.toggle(e);
@@ -60,6 +70,11 @@ function confirmReset() {
   emit('reset');
   popover.value?.hide();
 }
+
+function confirmReopen() {
+  emit('reopen');
+  popover.value?.hide();
+}
 </script>
 
 <template>
@@ -84,11 +99,18 @@ function confirmReset() {
             <small>Set 1 giá → tất cả các ngày trong khoảng</small>
           </div>
         </button>
-        <button class="menu-item danger" @click="confirmReset">
-          <i class="pi pi-undo" />
+        <button v-if="canReopen" class="menu-item reopen" @click="confirmReopen">
+          <i class="pi pi-check-circle" />
           <div>
-            <div>Đặt lại về mặc định</div>
-            <small>Tắt tất cả override trong khoảng đang xem</small>
+            <div>Mở bán khoảng ngày</div>
+            <small>Mở bán lại các ngày đang đóng trong khoảng đang xem</small>
+          </div>
+        </button>
+        <button class="menu-item danger" @click="confirmReset">
+          <i :class="resetIcon || 'pi pi-undo'" />
+          <div>
+            <div>{{ resetLabel || 'Đặt lại về mặc định' }}</div>
+            <small>{{ resetHint || 'Đưa về giá trị mặc định trong khoảng đang xem' }}</small>
           </div>
         </button>
       </template>
@@ -130,9 +152,9 @@ function confirmReset() {
 </template>
 
 <style scoped>
-.row-menu-btn { width: 24px; height: 24px; opacity: 0; transition: opacity 0.1s; }
-:deep(.row:hover) .row-menu-btn,
-.row-menu-btn:focus { opacity: 1; }
+.row-menu-btn { width: 24px; height: 24px; opacity: 0.5; transition: opacity 0.1s; }
+.row-menu-btn:focus,
+.row-menu-btn:focus-visible { opacity: 1; }
 .menu-pop { min-width: 280px; }
 .menu-header { font-size: 0.8rem; font-weight: 500; color: var(--p-text-muted-color); padding: 0.25rem 0.5rem 0.5rem; border-bottom: 1px solid var(--p-surface-200); margin-bottom: 0.5rem; }
 .menu-item {
@@ -141,6 +163,8 @@ function confirmReset() {
   text-align: left; border-radius: 4px; color: inherit; font: inherit;
 }
 .menu-item:hover { background: var(--p-surface-100); }
+.menu-item.reopen { color: var(--p-green-700); }
+.menu-item.reopen:hover { background: var(--p-green-50); }
 .menu-item.danger:hover { background: var(--p-red-50); }
 .menu-item.danger { color: var(--p-red-700); }
 .menu-item small { display: block; color: var(--p-text-muted-color); font-size: 0.72rem; margin-top: 0.1rem; }

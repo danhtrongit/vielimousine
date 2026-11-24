@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, ref } from 'vue';
+import { computed, onMounted, ref } from 'vue';
 import Column from 'primevue/column';
 import Dialog from 'primevue/dialog';
 import Tag from 'primevue/tag';
@@ -7,33 +7,43 @@ import DataTablePanel from '@/components/DataTablePanel.vue';
 import FilterBar, { type FilterDef } from '@/components/FilterBar.vue';
 import PageHeader from '@/components/PageHeader.vue';
 import { useUIStore } from '@/stores/ui.store';
+import { useLookupStore } from '@/stores/lookup.store';
 import { formatDateTime } from '@/composables/useFormat';
 import type { ActivityLog } from '@/api/activityLog.api';
 
 const ui = useUIStore();
+const lookup = useLookupStore();
 
-const filterSchema: FilterDef[] = [
+const filterSchema = computed<FilterDef[]>(() => [
   { key: 'entity_type', label: 'Loại đối tượng', type: 'enum', options: [
-    { label: 'Đơn hàng',  value: 'order' },
-    { label: 'Khách hàng', value: 'customer' },
-    { label: 'Thanh toán', value: 'payment' },
+    { label: 'Đơn hàng',    value: 'order' },
+    { label: 'Khách hàng',  value: 'customer' },
+    { label: 'Thanh toán',  value: 'payment' },
     { label: 'Mã giảm giá', value: 'coupon' },
-    { label: 'Đăng nhập', value: 'auth' },
-    { label: 'Email',     value: 'mail' },
+    { label: 'Khách sạn',   value: 'hotel' },
+    { label: 'Phòng',       value: 'room' },
+    { label: 'Đăng nhập',   value: 'auth' },
+    { label: 'Email',       value: 'mail' },
     { label: 'Phiên token', value: 'token' },
   ]},
   { key: 'action', label: 'Hành động', type: 'string' },
   { key: 'entity_id', label: 'ID đối tượng', type: 'string' },
-  { key: 'actor_user_id', label: 'User ID thực hiện', type: 'string' },
+  {
+    key: 'actor_user_id',
+    label: 'Người thực hiện',
+    type: 'enum',
+    options: lookup.users.map((u) => ({ label: u.display_name || `User #${u.id}`, value: String(u.id) })),
+  },
   { key: 'date_from', label: 'Từ ngày', type: 'date' },
   { key: 'date_to', label: 'Đến ngày', type: 'date' },
-];
+]);
 
 const detail = ref<ActivityLog | null>(null);
 const dialog = ref(false);
 
 onMounted(() => {
   ui.setBreadcrumb([{ label: 'Nhật ký hệ thống' }]);
+  void lookup.ensureLoaded();
 });
 
 function openDetail(row: ActivityLog) {
@@ -53,8 +63,18 @@ function prettyJson(value: unknown): string {
   try { return JSON.stringify(value, null, 2); } catch { return String(value); }
 }
 
-function isOrderLink(row: ActivityLog): boolean {
-  return row.entity_type === 'order' && row.entity_id > 0;
+const ENTITY_ROUTES: Record<string, string> = {
+  order: '/orders',
+  customer: '/customers',
+  coupon: '/coupons',
+  hotel: '/hotels',
+  room: '/rooms',
+};
+
+function entityRoute(row: ActivityLog): string | null {
+  if (!row.entity_id || row.entity_id <= 0) return null;
+  const base = ENTITY_ROUTES[row.entity_type];
+  return base ? `${base}/${row.entity_id}` : null;
 }
 </script>
 
@@ -74,11 +94,13 @@ function isOrderLink(row: ActivityLog): boolean {
       <Column field="created_at" header="Thời gian" sortable>
         <template #body="{ data }">{{ formatDateTime(data.created_at) }}</template>
       </Column>
-      <Column field="actor_user_id" header="User" />
+      <Column field="actor_user_id" header="Người thực hiện">
+        <template #body="{ data }">{{ lookup.displayUser(data.actor_user_id) }}</template>
+      </Column>
       <Column field="entity_type" header="Loại" />
       <Column field="entity_id" header="ID">
         <template #body="{ data }">
-          <RouterLink v-if="isOrderLink(data)" :to="`/orders/${data.entity_id}`" class="link">#{{ data.entity_id }}</RouterLink>
+          <RouterLink v-if="entityRoute(data)" :to="entityRoute(data)!" class="link">#{{ data.entity_id }}</RouterLink>
           <span v-else>{{ data.entity_id || '—' }}</span>
         </template>
       </Column>
@@ -101,7 +123,7 @@ function isOrderLink(row: ActivityLog): boolean {
       <div v-if="detail" class="detail">
         <div class="grid-2">
           <div><strong>Thời gian:</strong> {{ formatDateTime(detail.created_at) }}</div>
-          <div><strong>User:</strong> {{ detail.actor_user_id || '—' }}</div>
+          <div><strong>Người thực hiện:</strong> {{ lookup.displayUser(detail.actor_user_id) }}</div>
           <div><strong>Loại:</strong> {{ detail.entity_type }}</div>
           <div><strong>ID:</strong> {{ detail.entity_id || '—' }}</div>
           <div><strong>Hành động:</strong> {{ detail.action }}</div>

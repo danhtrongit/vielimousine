@@ -22,9 +22,17 @@ const props = defineProps<{
   pendingCount: number;
 }>();
 
+export interface QuickUpdateAppliedPayload {
+  kind: Kind;
+  roomIds: number[];
+  from: string;
+  to: string;
+  weekdays: number[] | null;
+}
+
 const emit = defineEmits<{
   (e: 'update:visible', v: boolean): void;
-  (e: 'applied'): void;
+  (e: 'applied', payload: QuickUpdateAppliedPayload): void;
 }>();
 
 const lookup = useLookupStore();
@@ -224,7 +232,13 @@ async function doSubmit() {
     );
 
     showConfirm.value = false;
-    emit('applied');
+    emit('applied', {
+      kind: kind.value,
+      roomIds: [...effectiveRoomIds.value],
+      from,
+      to,
+      weekdays: wd,
+    });
     emit('update:visible', false);
   } catch (e) {
     // Partial success: notify what was done before the failure

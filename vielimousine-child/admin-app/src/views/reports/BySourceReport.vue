@@ -6,9 +6,10 @@ import DataTable from 'primevue/datatable';
 import Column from 'primevue/column';
 import Button from 'primevue/button';
 import { useCsvExport } from '@/composables/useCsvExport';
-import { formatVND } from '@/composables/useFormat';
+import { formatVND, ymdLocal } from '@/composables/useFormat';
 import { useNotify } from '@/composables/useNotify';
 import { labelSource } from '@/stores/lookup.store';
+import { countsAsRevenue } from './reportHelpers';
 import type { Order } from '@/types/order';
 
 const props = defineProps<{ orders: Order[] }>();
@@ -18,7 +19,7 @@ const notify = useNotify();
 const aggregated = computed(() => {
   const map = new Map<string, { source: string; orders: number; revenue: number; paid: number }>();
   for (const o of props.orders) {
-    if (o.status === 'cancelled') continue;
+    if (!countsAsRevenue(o)) continue;
     const src = o.source || 'unknown';
     if (!map.has(src)) {
       map.set(src, { source: src, orders: 0, revenue: 0, paid: 0 });
@@ -52,7 +53,7 @@ const chartOptions = {
 function exportCsv() {
   try {
     csv.downloadCsv(
-      `vie-by-source-${new Date().toISOString().slice(0, 10)}.csv`,
+      `vie-by-source-${ymdLocal(new Date())}.csv`,
       ['Nguồn', 'Số đơn', 'Doanh thu', 'Đã thu', 'AOV'],
       aggregated.value.map((r) => [
         labelSource(r.source),
@@ -91,7 +92,7 @@ function exportCsv() {
               <template #body="{ data }">{{ labelSource(data.source) }}</template>
             </Column>
             <Column field="orders" header="Số đơn" sortable />
-            <Column header="Doanh thu" sortable>
+            <Column field="revenue" header="Doanh thu" sortable>
               <template #body="{ data }">{{ formatVND(data.revenue) }}</template>
             </Column>
             <Column header="AOV (TB/đơn)">

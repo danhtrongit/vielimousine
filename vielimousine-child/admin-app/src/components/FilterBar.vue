@@ -33,8 +33,9 @@ watch(() => route.query, initFromRoute);
 const activeFilters = computed(() => {
   return props.schema
     .map((f) => {
-      const v = state[f.key];
-      if (v === '' || v === null || v === undefined) return null;
+      const raw = route.query[f.key];
+      const v = typeof raw === 'string' ? raw : '';
+      if (v === '') return null;
       let display = v;
       if (f.type === 'enum') {
         display = f.options?.find((o) => o.value === v)?.label ?? v;
@@ -45,6 +46,12 @@ const activeFilters = computed(() => {
 });
 
 const hasActive = computed(() => activeFilters.value.length > 0);
+const hasDraft = computed(() =>
+  props.schema.some((f) => {
+    const v = state[f.key];
+    return v !== '' && v !== null && v !== undefined;
+  }),
+);
 
 function apply() {
   const out: Record<string, string> = { page: '1' };
@@ -107,7 +114,7 @@ function reset() {
           severity="secondary"
           outlined
           @click="reset"
-          :disabled="!hasActive"
+          :disabled="!hasActive && !hasDraft"
         />
       </div>
     </div>

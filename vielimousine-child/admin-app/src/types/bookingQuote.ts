@@ -55,7 +55,7 @@ export interface BookingQuotePayment {
   expected_amount: number;
   received_amount: number;
   currency: 'VND';
-  status: 'pending' | 'paid' | 'review';
+  status: 'pending' | 'paid' | 'review' | 'cancelled' | 'dismissed';
   transaction_id: string | null;
   paid_at: string | null;
   created_at: string;
@@ -70,10 +70,15 @@ export interface BookingQuotePaymentReceipt {
   received_amount: number;
   order_amount: number;
   currency: string;
-  outcome: 'accepted' | 'review';
+  outcome: 'accepted' | 'review' | 'dismissed';
   reason: string | null;
   paid_at: string;
   created_at: string;
+}
+
+export interface ResolvePaymentReviewPayload {
+  receipt_id: number;
+  action: 'accept' | 'dismiss';
 }
 
 export interface BookingQuote {

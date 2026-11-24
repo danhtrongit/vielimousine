@@ -94,8 +94,13 @@ export function lineTotal(line: BookingQuoteLinePayload): number {
   return Math.min(MAX_MONEY, Math.max(0, Math.round(line.quantity || 0)) * Math.max(0, Math.round(line.unit_price || 0)));
 }
 
-export function quoteAmounts(payload: BookingQuotePayload): { subtotal: number; total: number; deposit: number; remaining: number } {
-  const subtotal = Math.min(MAX_MONEY, payload.lines.reduce((sum, line) => sum + lineTotal(line), 0));
+export function quoteAmounts(
+  payload: BookingQuotePayload,
+  subtotalOverride?: number | null,
+): { subtotal: number; total: number; deposit: number; remaining: number } {
+  const subtotal = subtotalOverride !== undefined && subtotalOverride !== null
+    ? Math.min(MAX_MONEY, Math.max(0, Math.round(subtotalOverride)))
+    : Math.min(MAX_MONEY, payload.lines.reduce((sum, line) => sum + lineTotal(line), 0));
   const total = Math.max(0, Math.round((subtotal - Math.max(0, Math.round(payload.discount || 0))) / 1000) * 1000);
   const rawDeposit = payload.deposit_type === 'percent'
     ? Math.ceil(total * Math.max(0, payload.deposit_value || 0) / 100)
@@ -104,7 +109,11 @@ export function quoteAmounts(payload: BookingQuotePayload): { subtotal: number; 
   return { subtotal, total, deposit, remaining: Math.max(0, total - deposit) };
 }
 
-export function validateQuote(payload: BookingQuotePayload, forPublish = false): string[] {
+export function validateQuote(
+  payload: BookingQuotePayload,
+  forPublish = false,
+  subtotalOverride?: number | null,
+): string[] {
   const errors: string[] = [];
   if (forPublish && !payload.customer_name.trim()) errors.push('Vui lòng nhập tên khách hàng hoặc tên đoàn.');
   if (forPublish && !payload.title.trim()) errors.push('Vui lòng nhập tên dịch vụ hoặc chuyến đi.');
@@ -126,12 +135,15 @@ export function validateQuote(payload: BookingQuotePayload, forPublish = false):
   const rawSubtotal = payload.lines.reduce((sum, line) => sum + Math.max(0, line.quantity || 0) * Math.max(0, line.unit_price || 0), 0);
   if (rawSubtotal > MAX_MONEY) errors.push('Tổng báo giá vượt giới hạn cho phép.');
   if (payload.trip_start && payload.trip_end && payload.trip_end < payload.trip_start) errors.push('Ngày về không được trước ngày đi.');
-  const amounts = quoteAmounts(payload);
-  if (payload.discount < 0 || payload.discount > amounts.subtotal) errors.push('Giảm giá không được vượt quá tạm tính.');
+  const amounts = quoteAmounts(payload, subtotalOverride);
+  const hasKnownSubtotal = payload.lines.length > 0 || (subtotalOverride !== undefined && subtotalOverride !== null);
+  if (payload.discount < 0 || (hasKnownSubtotal && payload.discount > amounts.subtotal)) {
+    errors.push('Giảm giá không được vượt quá tạm tính.');
+  }
   if (payload.deposit_value < 0) errors.push('Giá trị tiền cọc không được âm.');
   if (payload.deposit_type === 'percent' && payload.deposit_value > 100) errors.push('Tỷ lệ cọc không được quá 100%.');
   if (forPublish && payload.deposit_type === 'percent' && payload.deposit_value <= 0) errors.push('Tỷ lệ cọc phải lớn hơn 0.');
-  if (payload.deposit_type === 'fixed' && payload.lines.length > 0 && payload.deposit_value > amounts.total) errors.push('Tiền cọc không được vượt quá tổng tiền.');
+  if (payload.deposit_type === 'fixed' && hasKnownSubtotal && payload.deposit_value > amounts.total) errors.push('Tiền cọc không được vượt quá tổng tiền.');
   if (forPublish && payload.deposit_type === 'fixed' && payload.deposit_value <= 0) errors.push('Tiền cọc phải lớn hơn 0.');
   if (forPublish && payload.items.length === 0 && !payload.lines.some((line) => lineTotal(line) > 0)) errors.push('Cần chọn phòng để hệ thống tính giá trước khi phát hành.');
   if (forPublish && payload.items.length === 0 && (amounts.total <= 0 || amounts.deposit <= 0)) errors.push('Tổng tiền và tiền cọc phải lớn hơn 0 để phát hành.');

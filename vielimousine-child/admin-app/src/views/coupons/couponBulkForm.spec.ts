@@ -2,7 +2,10 @@ import { describe, it, expect } from 'vitest';
 import {
   CODE_MAX_LENGTH,
   normalizeAffix,
+  parseLocalMysql,
+  toLocalMysql,
   validateBulkForm,
+  validateCouponFields,
   type BulkFormInput,
 } from './couponBulkForm';
 
@@ -25,9 +28,37 @@ describe('normalizeAffix', () => {
   });
 });
 
+describe('toLocalMysql / parseLocalMysql (PRC-9 / ADM2-19)', () => {
+  it('formats local date without UTC shift and round-trips identically', () => {
+    const d = new Date(2026, 10, 30, 23, 59, 0);
+    const str = toLocalMysql(d);
+    expect(str).toBe('2026-11-30 23:59:00');
+    const parsed = parseLocalMysql(str);
+    expect(parsed).not.toBeNull();
+    expect(toLocalMysql(parsed)).toBe('2026-11-30 23:59:00');
+  });
+});
+
+describe('validateCouponFields', () => {
+  it('enforces percentage 1..100, fixed > 0, and usage_limit_per_user <= usage_limit', () => {
+    expect(validateCouponFields({ type: 'percentage', value: 0 })).toMatch(/phần trăm/);
+    expect(validateCouponFields({ type: 'percentage', value: 101 })).toMatch(/phần trăm/);
+    expect(validateCouponFields({ type: 'percentage', value: 100 })).toBeNull();
+    expect(validateCouponFields({ type: 'fixed', value: 0 })).toMatch(/lớn hơn 0/);
+    expect(
+      validateCouponFields({ type: 'fixed', value: 50000, usage_limit: 5, usage_limit_per_user: 10 }),
+    ).toMatch(/vượt quá/);
+  });
+});
+
 describe('validateBulkForm', () => {
   it('accepts a valid configuration', () => {
     expect(validateBulkForm(base)).toBeNull();
+  });
+
+  it('rejects null/invalid quantity when supplied (ADM2-21)', () => {
+    expect(validateBulkForm({ ...base, quantity: null })).toMatch(/Số lượng/);
+    expect(validateBulkForm({ ...base, quantity: 0 })).toMatch(/Số lượng/);
   });
 
   it('rejects affixes with characters outside [A-Z0-9_-]', () => {

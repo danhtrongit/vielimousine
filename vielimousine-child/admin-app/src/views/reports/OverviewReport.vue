@@ -1,4 +1,5 @@
 <script setup lang="ts">
+import Message from 'primevue/message';
 import RevenueReport from './RevenueReport.vue';
 import ByHotelReport from './ByHotelReport.vue';
 import BySourceReport from './BySourceReport.vue';
@@ -7,6 +8,8 @@ import type { Order } from '@/types/order';
 
 defineProps<{
   orders: Order[];
+  ordersRestricted?: boolean;
+  ordersError?: boolean;
   dateFrom: string;
   dateTo: string;
   hotelIds: number[];
@@ -17,7 +20,14 @@ defineProps<{
 
 <template>
   <div class="overview">
-    <section>
+    <Message v-if="ordersRestricted" severity="info" :closable="false">
+      Bạn không có quyền xem dữ liệu đơn hàng (doanh thu tổng, theo nguồn, theo nhân viên sales). Báo cáo theo khách sạn vẫn hiển thị bên dưới.
+    </Message>
+    <Message v-else-if="ordersError" severity="warn" :closable="false">
+      Không tải được dữ liệu đơn hàng cho tổng quan doanh thu.
+    </Message>
+
+    <section v-if="!ordersRestricted && !ordersError">
       <RevenueReport :orders="orders" />
     </section>
 
@@ -32,12 +42,12 @@ defineProps<{
       />
     </section>
 
-    <section>
+    <section v-if="!ordersRestricted && !ordersError">
       <h2 class="section-title"><i class="pi pi-tag" /> Theo nguồn</h2>
       <BySourceReport :orders="orders" />
     </section>
 
-    <section>
+    <section v-if="!ordersRestricted && !ordersError">
       <h2 class="section-title"><i class="pi pi-users" /> Theo nhân viên sales</h2>
       <BySalesReport :orders="orders" />
     </section>

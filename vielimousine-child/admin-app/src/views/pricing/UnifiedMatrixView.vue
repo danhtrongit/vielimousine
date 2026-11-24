@@ -16,9 +16,10 @@ import { ymdLocal, decodeEntities } from '@/composables/useFormat';
 import type { Hotel, Room } from '@/types/hotel';
 import PricingCell from './PricingCell.vue';
 import RowActionMenu from './RowActionMenu.vue';
-import QuickUpdateDialog from './QuickUpdateDialog.vue';
+import QuickUpdateDialog, { type QuickUpdateAppliedPayload } from './QuickUpdateDialog.vue';
 
 const HOTEL_FILTER_STORAGE_KEY = 'pricing.matrix.hotelFilter.v1';
+const MAX_RANGE_DAYS = 92;
 
 type Row =
   | { kind: 'hotel-header'; key: string; hotel: Hotel; roomsCount: number }
@@ -73,13 +74,17 @@ const ROOM_HEADER_HEIGHT = 64;
 const HOTEL_HEADER_HEIGHT = 48;
 
 function fmtDate(d: Date): string { return ymdLocal(d); }
+function parseYmdLocal(d: string): Date {
+  const [y, m, day] = d.split('-').map(Number);
+  return new Date(y || 1970, (m || 1) - 1, day || 1);
+}
 function fmtDateVN(d: string): string {
-  const date = new Date(d);
+  const date = parseYmdLocal(d);
   const dow = ['CN', 'T2', 'T3', 'T4', 'T5', 'T6', 'T7'][date.getDay()];
   return `${dow}\n${String(date.getDate()).padStart(2, '0')}/${String(date.getMonth() + 1).padStart(2, '0')}`;
 }
 function isWeekend(d: string): boolean {
-  const day = new Date(d).getDay();
+  const day = parseYmdLocal(d).getDay();
   return day === 0 || day === 6;
 }
 function isToday(d: string): boolean { return d === todayStr; }
@@ -87,9 +92,9 @@ function isToday(d: string): boolean { return d === todayStr; }
 const dateRange = computed<string[]>(() => {
   const dates: string[] = [];
   if (!dateFrom.value || !dateTo.value) return dates;
-  const cursor = new Date(dateFrom.value);
-  const end = new Date(dateTo.value);
-  while (cursor <= end) {
+  const cursor = new Date(dateFrom.value.getFullYear(), dateFrom.value.getMonth(), dateFrom.value.getDate());
+  const end = new Date(dateTo.value.getFullYear(), dateTo.value.getMonth(), dateTo.value.getDate());
+  while (cursor <= end && dates.length < MAX_RANGE_DAYS) {
     dates.push(fmtDate(cursor));
     cursor.setDate(cursor.getDate() + 1);
   }
@@ -136,7 +141,53 @@ const roomKey = (rid: number, date: string) => `${rid}_${date}`;
 const surKey = (sid: number, date: string) => `${sid}_${date}`;
 const ticketKey = (hid: number, date: string) => `${hid}_${date}`;
 
-async function loadAll() {
+function overlayPendingOntoMaps(
+  rpMap: Map<string, RoomPrice>,
+  spMap: Map<string, SurchargePrice>,
+  tpMap: Map<string, TicketPrice>,
+) {
+  for (const change of pendingMap.value.values()) {
+    if (change.kind === 'room_price') {
+      const k = roomKey(change.room_id, change.date);
+      const base = rpMap.get(k);
+      const room = lookup.roomById(change.room_id);
+      rpMap.set(k, {
+        id: base?.id ?? 0,
+        room_id: change.room_id,
+        date: change.date,
+        price: change.fields.price ?? base?.price ?? room?.base_price ?? 0,
+        extra_adult_price: change.fields.extra_adult_price ?? base?.extra_adult_price ?? room?.extra_adult_price ?? 0,
+        stock: change.fields.stock ?? base?.stock ?? 0,
+        is_active: change.fields.is_active ?? base?.is_active ?? true,
+        source: change.fields.source ?? base?.source ?? 'manual',
+      });
+    } else if (change.kind === 'surcharge_price') {
+      const k = surKey(change.surcharge_id, change.date);
+      const base = spMap.get(k);
+      spMap.set(k, {
+        id: base?.id ?? 0,
+        surcharge_id: change.surcharge_id,
+        date: change.date,
+        amount: change.fields.amount ?? base?.amount ?? 0,
+        is_active: change.fields.is_active ?? base?.is_active ?? true,
+      });
+    } else if (change.kind === 'ticket_price') {
+      const k = ticketKey(change.hotel_id, change.date);
+      const base = tpMap.get(k);
+      const hotel = lookup.hotelById(change.hotel_id);
+      tpMap.set(k, {
+        id: base?.id ?? 0,
+        hotel_id: change.hotel_id,
+        route_id: change.fields.route_id ?? base?.route_id ?? 0,
+        date: change.date,
+        ticket_price: change.fields.ticket_price ?? base?.ticket_price ?? hotel?.default_ticket_price ?? 0,
+        is_active: change.fields.is_active ?? base?.is_active ?? true,
+      });
+    }
+  }
+}
+
+async function loadAll(opts: { clearErrors?: boolean } = {}) {
   if (dateRange.value.length === 0) return;
   loading.value = true;
   try {
@@ -147,15 +198,20 @@ async function loadAll() {
 
     const rpMap = new Map<string, RoomPrice>();
     for (const p of resp.data.room_prices) rpMap.set(roomKey(p.room_id, p.date), p);
-    roomPriceMap.value = rpMap;
 
     const spMap = new Map<string, SurchargePrice>();
     for (const p of resp.data.surcharge_prices) spMap.set(surKey(p.surcharge_id, p.date), p);
-    surchargePriceMap.value = spMap;
 
     const tpMap = new Map<string, TicketPrice>();
     for (const p of resp.data.ticket_prices) tpMap.set(ticketKey(p.hotel_id, p.date), p);
+
+    overlayPendingOntoMaps(rpMap, spMap, tpMap);
+    roomPriceMap.value = rpMap;
+    surchargePriceMap.value = spMap;
     ticketPriceMap.value = tpMap;
+    if (opts.clearErrors) {
+      errorKeys.value = new Set();
+    }
   } catch (e) {
     notify.apiError(e);
   } finally {
@@ -178,7 +234,21 @@ onBeforeRouteLeave(() => {
   return true;
 });
 
-watch([dateFrom, dateTo], loadAll);
+watch([dateFrom, dateTo], () => {
+  if (dateFrom.value && dateTo.value) {
+    const start = new Date(dateFrom.value.getFullYear(), dateFrom.value.getMonth(), dateFrom.value.getDate());
+    const end = new Date(dateTo.value.getFullYear(), dateTo.value.getMonth(), dateTo.value.getDate());
+    const diffDays = Math.floor((end.getTime() - start.getTime()) / 86_400_000) + 1;
+    if (diffDays > MAX_RANGE_DAYS) {
+      const clamped = new Date(start);
+      clamped.setDate(clamped.getDate() + MAX_RANGE_DAYS - 1);
+      dateTo.value = clamped;
+      notify.warn(`Khoảng ngày tối đa ${MAX_RANGE_DAYS} ngày`, `Đã giới hạn đến ${fmtDate(clamped)}`);
+      return;
+    }
+  }
+  loadAll({ clearErrors: true });
+});
 onMounted(async () => {
   window.addEventListener('beforeunload', beforeUnloadHandler);
   await lookup.ensureLoaded();
@@ -199,19 +269,28 @@ function getRoomPrice(room: Room, date: string): number {
   return roomPriceMap.value.get(roomKey(room.id, date))?.price ?? room.base_price ?? 0;
 }
 function getRoomExtraAdult(room: Room, date: string): number {
-  return roomPriceMap.value.get(roomKey(room.id, date))?.extra_adult_price ?? room.extra_adult_price ?? 0;
+  const v = roomPriceMap.value.get(roomKey(room.id, date))?.extra_adult_price;
+  return v && v > 0 ? v : (room.extra_adult_price ?? 0);
 }
 function getRoomStock(room: Room, date: string): number {
   return roomPriceMap.value.get(roomKey(room.id, date))?.stock ?? 0;
 }
 function getTicketPrice(hotel: Hotel, date: string): number {
-  return ticketPriceMap.value.get(ticketKey(hotel.id, date))?.ticket_price ?? hotel.default_ticket_price ?? 0;
+  const entry = ticketPriceMap.value.get(ticketKey(hotel.id, date));
+  if (!entry || entry.is_active === false) {
+    return hotel.default_ticket_price ?? 0;
+  }
+  return entry.ticket_price;
 }
 function getSurchargeAmount(rule: Surcharge, date: string): number {
   return surchargePriceMap.value.get(surKey(rule.id, date))?.amount ?? rule.amount ?? 0;
 }
 function hasTicketOverride(hotel: Hotel, date: string): boolean {
-  return ticketPriceMap.value.has(ticketKey(hotel.id, date));
+  const entry = ticketPriceMap.value.get(ticketKey(hotel.id, date));
+  return entry != null && entry.is_active !== false;
+}
+function isRoomClosed(room: Room, date: string): boolean {
+  return roomPriceMap.value.get(roomKey(room.id, date))?.is_active === false;
 }
 
 function hasRoomPriceOverride(room: Room, date: string): boolean {
@@ -219,7 +298,8 @@ function hasRoomPriceOverride(room: Room, date: string): boolean {
 }
 function hasExtraAdultOverride(room: Room, date: string): boolean {
   const r = roomPriceMap.value.get(roomKey(room.id, date));
-  return r != null && r.extra_adult_price !== (room.extra_adult_price ?? 0);
+  const v = r?.extra_adult_price ?? 0;
+  return r != null && v > 0 && v !== (room.extra_adult_price ?? 0);
 }
 function hasStockEntry(room: Room, date: string): boolean {
   return roomPriceMap.value.has(roomKey(room.id, date));
@@ -238,7 +318,24 @@ function enqueueChange(key: string, change: CellChange) {
 async function flush() {
   if (pendingMap.value.size === 0 || flushing.value) return;
   const entries = Array.from(pendingMap.value.entries());
-  const changes = entries.map(([, c]) => c);
+  // PricingCellsService::upsertRooms (PRC-1) ghi đè cột thiếu bằng 0 → bổ sung các field chưa sửa
+  // từ giá trị hiện tại của ô, để chỉ sửa 1 field không làm mất price/stock/is_active.
+  const changes = entries.map(([, c]) => {
+    if (c.kind !== 'room_price') return c;
+    const cur = roomPriceMap.value.get(roomKey(c.room_id, c.date));
+    const room = lookup.roomById(c.room_id);
+    const hasPriceOrStockEdit = c.fields.price !== undefined || c.fields.stock !== undefined;
+    return {
+      ...c,
+      fields: {
+        price: cur?.price ?? room?.base_price ?? 0,
+        extra_adult_price: cur?.extra_adult_price ?? room?.extra_adult_price ?? 0,
+        stock: cur?.stock ?? 0,
+        is_active: hasPriceOrStockEdit ? true : (cur?.is_active ?? true),
+        ...c.fields,
+      },
+    };
+  });
   flushing.value = true;
   try {
     const resp = await pricingApi.saveCells(changes);
@@ -271,8 +368,9 @@ async function flush() {
 // ── Optimistic update handlers ──
 function setRoomPriceField(room: Room, date: string, field: 'price' | 'extra_adult_price' | 'stock', value: number) {
   const existing = roomPriceMap.value.get(roomKey(room.id, date));
+  const reopen = field === 'price' || field === 'stock';
   const optimistic: RoomPrice = existing
-    ? { ...existing, [field]: value }
+    ? { ...existing, [field]: value, ...(reopen ? { is_active: true } : {}) }
     : {
         id: 0, room_id: room.id, date,
         price: field === 'price' ? value : (room.base_price ?? 0),
@@ -284,24 +382,101 @@ function setRoomPriceField(room: Room, date: string, field: 'price' | 'extra_adu
   next.set(roomKey(room.id, date), optimistic);
   roomPriceMap.value = next;
 
-  enqueueChange(`room_${room.id}_${date}`, {
+  const key = pendingKeyForRoom(room.id, date);
+  const prev = pendingMap.value.get(key);
+  const prevFields = prev?.kind === 'room_price' ? prev.fields : {};
+  enqueueChange(key, {
     kind: 'room_price',
     room_id: room.id,
     date,
     fields: {
-      price: optimistic.price,
-      extra_adult_price: optimistic.extra_adult_price,
-      stock: optimistic.stock,
-      is_active: optimistic.is_active,
+      ...prevFields,
+      [field]: value,
+      ...(reopen ? { is_active: true } : {}),
       source: 'manual',
     },
   });
 }
 
+function hasPendingRoomField(roomId: number, date: string, field: 'price' | 'extra_adult_price' | 'stock'): boolean {
+  const c = pendingMap.value.get(pendingKeyForRoom(roomId, date));
+  return c?.kind === 'room_price' && field in c.fields;
+}
+
+function expandScopeDates(from: string, to: string, weekdays: number[] | null): string[] {
+  const out: string[] = [];
+  const cursor = parseYmdLocal(from);
+  const end = parseYmdLocal(to);
+  const filter = weekdays && weekdays.length > 0 ? new Set(weekdays) : null;
+  while (cursor <= end && out.length < 366) {
+    const dow = cursor.getDay() === 0 ? 7 : cursor.getDay();
+    if (!filter || filter.has(dow)) {
+      out.push(fmtDate(cursor));
+    }
+    cursor.setDate(cursor.getDate() + 1);
+  }
+  return out;
+}
+
+function reconcilePending(
+  kind: 'room_price' | 'ticket_price',
+  entityIds: number[],
+  from: string,
+  to: string,
+  weekdays: number[] | null,
+  field?: 'price' | 'extra_adult_price' | 'stock' | 'is_active',
+) {
+  const dates = expandScopeDates(from, to, weekdays);
+  const nextPending = new Map(pendingMap.value);
+  const nextErrors = new Set(errorKeys.value);
+  let changed = false;
+
+  for (const id of entityIds) {
+    for (const d of dates) {
+      if (kind === 'ticket_price') {
+        const key = pendingKeyForTicket(id, d);
+        if (nextPending.delete(key)) changed = true;
+        nextErrors.delete(key);
+        continue;
+      }
+      const key = pendingKeyForRoom(id, d);
+      const entry = nextPending.get(key);
+      if (!entry || entry.kind !== 'room_price') continue;
+      if (!field) {
+        nextPending.delete(key);
+        nextErrors.delete(key);
+        changed = true;
+        continue;
+      }
+      if (field in entry.fields) {
+        const rest = { ...entry.fields };
+        delete rest[field];
+        const hasEditable =
+          rest.price !== undefined ||
+          rest.extra_adult_price !== undefined ||
+          rest.stock !== undefined ||
+          rest.is_active !== undefined;
+        if (hasEditable) {
+          nextPending.set(key, { ...entry, fields: rest });
+        } else {
+          nextPending.delete(key);
+          nextErrors.delete(key);
+        }
+        changed = true;
+      }
+    }
+  }
+
+  if (changed) {
+    pendingMap.value = nextPending;
+    errorKeys.value = nextErrors;
+  }
+}
+
 function onTicketChange(hotel: Hotel, date: string, value: number) {
   const existing = ticketPriceMap.value.get(ticketKey(hotel.id, date));
   const optimistic: TicketPrice = existing
-    ? { ...existing, ticket_price: value }
+    ? { ...existing, ticket_price: value, is_active: true }
     : { id: 0, hotel_id: hotel.id, route_id: 0, date, ticket_price: value, is_active: true };
   const next = new Map(ticketPriceMap.value);
   next.set(ticketKey(hotel.id, date), optimistic);
@@ -311,7 +486,7 @@ function onTicketChange(hotel: Hotel, date: string, value: number) {
     kind: 'ticket_price',
     hotel_id: hotel.id,
     date,
-    fields: { ticket_price: value, route_id: 0 },
+    fields: { ticket_price: value, route_id: 0, is_active: true },
   });
 }
 
@@ -342,28 +517,32 @@ async function applyRangeForRow(
     if (row.kind === 'ticket') {
       await ticketPricesApi.bulk(
         { hotel_ids: [row.hotel.id], route_id: 0, date_from: payload.from, date_to: payload.to, weekdays: payload.weekdays },
-        { ticket_price: payload.value },
+        { ticket_price: payload.value, is_active: true },
       );
+      reconcilePending('ticket_price', [row.hotel.id], payload.from, payload.to, payload.weekdays);
     } else if (row.kind === 'room-price') {
       await roomPricesApi.bulk(
         { room_ids: [row.room.id], date_from: payload.from, date_to: payload.to, weekdays: payload.weekdays },
-        { price: payload.value },
+        { price: payload.value, is_active: true },
       );
+      reconcilePending('room_price', [row.room.id], payload.from, payload.to, payload.weekdays, 'price');
     } else if (row.kind === 'extra-adult') {
       await roomPricesApi.bulk(
         { room_ids: [row.room.id], date_from: payload.from, date_to: payload.to, weekdays: payload.weekdays },
-        { extra_adult_price: payload.value },
+        { extra_adult_price: payload.value, is_active: true },
       );
+      reconcilePending('room_price', [row.room.id], payload.from, payload.to, payload.weekdays, 'extra_adult_price');
     } else if (row.kind === 'room-stock') {
       await roomPricesApi.bulk(
         { room_ids: [row.room.id], date_from: payload.from, date_to: payload.to, weekdays: payload.weekdays },
-        { stock: payload.value },
+        { stock: payload.value, is_active: true },
       );
+      reconcilePending('room_price', [row.room.id], payload.from, payload.to, payload.weekdays, 'stock');
     } else {
       return;
     }
     notify.success('Đã áp dụng hàng loạt');
-    await loadAll();
+    await loadAll({ clearErrors: true });
   } catch (e) {
     notify.apiError(e);
   } finally {
@@ -371,28 +550,90 @@ async function applyRangeForRow(
   }
 }
 
-async function resetRow(row: Row): Promise<void> {
-  if (row.kind === 'hotel-header' || row.kind === 'room-header') return;
-  if (!confirm('Tắt tất cả override trong khoảng ngày đang xem?')) return;
+async function reopenRow(row: Row): Promise<void> {
+  if (row.kind !== 'room-price' && row.kind !== 'room-stock') return;
+  const from = fmtDate(dateFrom.value);
+  const to = fmtDate(dateTo.value);
   flushing.value = true;
   try {
-    const scope = {
-      date_from: fmtDate(dateFrom.value),
-      date_to: fmtDate(dateTo.value),
-      weekdays: null,
-    };
-    if (row.kind === 'ticket') {
-      await ticketPricesApi.bulk({ hotel_ids: [row.hotel.id], route_id: 0, ...scope }, { is_active: false });
-    } else if (row.kind === 'room-price' || row.kind === 'extra-adult' || row.kind === 'room-stock') {
-      await roomPricesApi.bulk({ room_ids: [row.room.id], ...scope }, { is_active: false });
-    }
-    notify.success('Đã reset');
-    await loadAll();
+    await roomPricesApi.bulk({ room_ids: [row.room.id], date_from: from, date_to: to, weekdays: null }, { is_active: true });
+    reconcilePending('room_price', [row.room.id], from, to, null, 'is_active');
+    notify.success('Đã mở bán lại khoảng ngày');
+    await loadAll({ clearErrors: true });
   } catch (e) {
     notify.apiError(e);
   } finally {
     flushing.value = false;
   }
+}
+
+async function onQuickApplied(payload: QuickUpdateAppliedPayload): Promise<void> {
+  const fieldMap = {
+    room_price: 'price',
+    extra_adult_price: 'extra_adult_price',
+    room_stock: 'stock',
+  } as const;
+  reconcilePending('room_price', payload.roomIds, payload.from, payload.to, payload.weekdays, fieldMap[payload.kind]);
+  await loadAll({ clearErrors: true });
+}
+
+async function resetRow(row: Row): Promise<void> {
+  if (row.kind === 'hotel-header' || row.kind === 'room-header' || row.kind === 'surcharge') return;
+  const from = fmtDate(dateFrom.value);
+  const to = fmtDate(dateTo.value);
+  const scope = { date_from: from, date_to: to, weekdays: null };
+
+  if (row.kind === 'ticket') {
+    if (!confirm(`Tắt override giá vé cho "${decodeEntities(row.hotel.name)}" từ ${from} đến ${to}? (Sẽ dùng giá vé mặc định khách sạn)`)) return;
+  } else if (row.kind === 'extra-adult') {
+    if (!confirm(`Đặt lại phụ thu người lớn về mặc định phòng cho "${decodeEntities(row.room.name)}" từ ${from} đến ${to}? (Giá phòng, tồn kho và mở bán được giữ nguyên)`)) return;
+  } else {
+    if (!confirm(`Đóng bán phòng "${decodeEntities(row.room.name)}" từ ${from} đến ${to}? Toàn bộ các ngày trong khoảng này sẽ chuyển sang ngưng bán.`)) return;
+  }
+
+  flushing.value = true;
+  try {
+    if (row.kind === 'ticket') {
+      await ticketPricesApi.bulk({ hotel_ids: [row.hotel.id], route_id: 0, ...scope }, { is_active: false });
+      reconcilePending('ticket_price', [row.hotel.id], from, to, null);
+      notify.success('Đã đặt lại giá vé về mặc định');
+    } else if (row.kind === 'extra-adult') {
+      await roomPricesApi.bulk({ room_ids: [row.room.id], ...scope }, { extra_adult_price: 0 });
+      reconcilePending('room_price', [row.room.id], from, to, null, 'extra_adult_price');
+      notify.success('Đã đặt lại phụ thu người lớn về mặc định');
+    } else {
+      await roomPricesApi.bulk({ room_ids: [row.room.id], ...scope }, { is_active: false });
+      reconcilePending('room_price', [row.room.id], from, to, null);
+      notify.success('Đã đóng bán trong khoảng ngày');
+    }
+    await loadAll({ clearErrors: true });
+  } catch (e) {
+    notify.apiError(e);
+  } finally {
+    flushing.value = false;
+  }
+}
+
+function rowResetMeta(row: Row): { label: string; hint: string; icon: string } {
+  if (row.kind === 'ticket') {
+    return {
+      label: 'Đặt lại về mặc định',
+      hint: 'Tắt override, dùng giá vé mặc định khách sạn',
+      icon: 'pi pi-undo',
+    };
+  }
+  if (row.kind === 'extra-adult') {
+    return {
+      label: 'Đặt lại về mặc định',
+      hint: 'Đưa phụ thu NL về mặc định phòng (giữ mở bán)',
+      icon: 'pi pi-undo',
+    };
+  }
+  return {
+    label: 'Đóng bán khoảng ngày',
+    hint: 'Ngưng bán phòng này trong khoảng ngày đang xem',
+    icon: 'pi pi-ban',
+  };
 }
 
 function ruleLabel(rule: Surcharge): string {
@@ -437,16 +678,16 @@ function fillRowFromCell(row: Row, sourceDate: string, value: number) {
   for (const d of dateRange.value) {
     if (d === sourceDate) continue;
     if (row.kind === 'ticket') {
-      if (getTicketPrice(row.hotel, d) === value) continue;
+      if (getTicketPrice(row.hotel, d) === value && hasTicketOverride(row.hotel, d)) continue;
       onTicketChange(row.hotel, d, value);
     } else if (row.kind === 'room-price') {
-      if (getRoomPrice(row.room, d) === value) continue;
+      if (getRoomPrice(row.room, d) === value && !isRoomClosed(row.room, d)) continue;
       setRoomPriceField(row.room, d, 'price', value);
     } else if (row.kind === 'extra-adult') {
       if (getRoomExtraAdult(row.room, d) === value) continue;
       setRoomPriceField(row.room, d, 'extra_adult_price', value);
     } else if (row.kind === 'room-stock') {
-      if (getRoomStock(row.room, d) === value) continue;
+      if (getRoomStock(row.room, d) === value && !isRoomClosed(row.room, d)) continue;
       setRoomPriceField(row.room, d, 'stock', value);
     } else if (row.kind === 'surcharge') {
       if (getSurchargeAmount(row.rule, d) === value) continue;
@@ -457,7 +698,7 @@ function fillRowFromCell(row: Row, sourceDate: string, value: number) {
     applied++;
   }
   if (applied > 0) {
-    notify.info('Đã áp giá trị cho cả dòng', `${applied} ô · sẽ tự lưu sau 600ms`);
+    notify.info('Đã áp giá trị cho cả dòng', `${applied} ô · nhấn "Cập nhật" để lưu`);
   }
 }
 
@@ -495,7 +736,7 @@ const pendingCount = computed(() => pendingMap.value.size);
           class="hotel-filter"
         />
       </div>
-      <Button label="Tải lại" icon="pi pi-refresh" outlined @click="loadAll" :loading="loading" />
+      <Button label="Tải lại" icon="pi pi-refresh" outlined @click="loadAll({ clearErrors: true })" :loading="loading" />
       <Button label="Cập nhật nhanh" icon="pi pi-bolt" severity="warn" @click="quickDialogVisible = true" />
       <Button
         v-if="selectedHotelIds.length > 0"
@@ -521,7 +762,7 @@ const pendingCount = computed(() => pendingMap.value.size);
       :default-date-from="fmtDate(dateFrom)"
       :default-date-to="fmtDate(dateTo)"
       :pending-count="pendingCount"
-      @applied="loadAll"
+      @applied="onQuickApplied"
     />
 
     <div v-if="loading && rows.length === 0" class="loading"><ProgressSpinner style="width: 40px;height: 40px" /></div>
@@ -584,8 +825,13 @@ const pendingCount = computed(() => pendingMap.value.size);
                   :date-from="fmtDate(dateFrom)"
                   :date-to="fmtDate(dateTo)"
                   :row-label="rowLabel(item)"
+                  :reset-label="rowResetMeta(item).label"
+                  :reset-hint="rowResetMeta(item).hint"
+                  :reset-icon="rowResetMeta(item).icon"
+                  :can-reopen="item.kind === 'room-price' || item.kind === 'room-stock'"
                   @apply-range="(p) => applyRangeForRow(item, p)"
                   @reset="resetRow(item)"
+                  @reopen="reopenRow(item)"
                 />
               </div>
 
@@ -613,12 +859,13 @@ const pendingCount = computed(() => pendingMap.value.size);
                   v-for="d in dateRange"
                   :key="d"
                   class="cell"
-                  :class="{ weekend: isWeekend(d), today: isToday(d), override: hasRoomPriceOverride(item.room, d) }"
+                  :class="{ weekend: isWeekend(d), today: isToday(d), override: hasRoomPriceOverride(item.room, d), closed: isRoomClosed(item.room, d) }"
                 >
+                  <span v-if="isRoomClosed(item.room, d)" class="cell-closed-pill" title="Đóng bán — sửa giá hoặc tồn kho để mở bán lại">Đóng bán</span>
                   <PricingCell
                     :model-value="getRoomPrice(item.room, d)"
                     :placeholder="item.room.base_price"
-                    :pending="pendingMap.has(pendingKeyForRoom(item.room.id, d))"
+                    :pending="hasPendingRoomField(item.room.id, d, 'price')"
                     :error="errorKeys.has(pendingKeyForRoom(item.room.id, d))"
                     :is-default="!hasRoomPriceOverride(item.room, d)"
                     @change="(v: number) => setRoomPriceField(item.room, d, 'price', v)"
@@ -637,7 +884,7 @@ const pendingCount = computed(() => pendingMap.value.size);
                   <PricingCell
                     :model-value="getRoomExtraAdult(item.room, d)"
                     :placeholder="item.room.extra_adult_price"
-                    :pending="pendingMap.has(pendingKeyForRoom(item.room.id, d))"
+                    :pending="hasPendingRoomField(item.room.id, d, 'extra_adult_price')"
                     :error="errorKeys.has(pendingKeyForRoom(item.room.id, d))"
                     :is-default="!hasExtraAdultOverride(item.room, d)"
                     @change="(v: number) => setRoomPriceField(item.room, d, 'extra_adult_price', v)"
@@ -670,12 +917,14 @@ const pendingCount = computed(() => pendingMap.value.size);
                   v-for="d in dateRange"
                   :key="d"
                   class="cell"
-                  :class="{ weekend: isWeekend(d), today: isToday(d), override: hasStockEntry(item.room, d) }"
+                  :class="{ weekend: isWeekend(d), today: isToday(d), override: hasStockEntry(item.room, d), closed: isRoomClosed(item.room, d) }"
                 >
+                  <span v-if="isRoomClosed(item.room, d)" class="cell-closed-pill" title="Đóng bán — sửa giá hoặc tồn kho để mở bán lại">Đóng bán</span>
                   <PricingCell
                     :model-value="getRoomStock(item.room, d)"
                     :placeholder="0"
-                    :pending="pendingMap.has(pendingKeyForRoom(item.room.id, d))"
+                    :pending="hasPendingRoomField(item.room.id, d, 'stock')"
+                    :error="errorKeys.has(pendingKeyForRoom(item.room.id, d))"
                     :is-default="!hasStockEntry(item.room, d)"
                     @change="(v: number) => setRoomPriceField(item.room, d, 'stock', v)"
                     @fill="(v: number) => fillRowFromCell(item, d, v)"
@@ -690,10 +939,11 @@ const pendingCount = computed(() => pendingMap.value.size);
 
     <div class="legend">
       <span class="legend-item"><i class="dot bg-override" /> Đã override</span>
+      <span class="legend-item"><i class="dot bg-closed" /> Đóng bán</span>
       <span class="legend-item"><i class="dot bg-weekend" /> Cuối tuần</span>
       <span class="legend-item"><i class="dot bg-today" /> Hôm nay</span>
       <span class="legend-item"><em>Giá trị mặc định</em> · <strong>Giá trị override</strong></span>
-      <span class="legend-item">Sửa giá rồi <kbd>Tab</kbd>/<kbd>Enter</kbd> · Tự lưu sau 600ms</span>
+      <span class="legend-item">Sửa giá rồi <kbd>Tab</kbd>/<kbd>Enter</kbd> · Nhấn <strong>Cập nhật</strong> để lưu</span>
     </div>
   </div>
 </template>
@@ -756,6 +1006,8 @@ const pendingCount = computed(() => pendingMap.value.size);
 .row {
   display: grid; border-bottom: 1px solid var(--p-surface-200);
 }
+.row:hover :deep(.row-menu-btn),
+.row:focus-within :deep(.row-menu-btn) { opacity: 1; }
 .row-ticket      { background: #fff7ed; }
 .row-room-price  { background: var(--p-blue-50); }
 .row-extra-adult { background: var(--p-surface-0); }
@@ -763,12 +1015,21 @@ const pendingCount = computed(() => pendingMap.value.size);
 .row-room-stock  { background: #f5f3ff; }
 
 .cell {
+  position: relative;
   border-right: 1px solid var(--p-surface-200);
   display: flex; align-items: center; justify-content: center; padding: 0;
   overflow: hidden;
   font-variant-numeric: tabular-nums;
 }
 .cell.override { box-shadow: inset 0 -2px 0 var(--p-primary-500); }
+.cell.closed { background: var(--p-red-50); color: var(--p-red-700); }
+.cell-closed-pill {
+  position: absolute; top: 2px; left: 3px;
+  font-size: 0.6rem; line-height: 1.1; font-weight: 600;
+  padding: 1px 4px; border-radius: 3px;
+  background: var(--p-red-100); color: var(--p-red-700);
+  pointer-events: none; z-index: 1;
+}
 
 .label-cell {
   position: sticky; left: 0; z-index: 2;
@@ -790,6 +1051,7 @@ const pendingCount = computed(() => pendingMap.value.size);
 .legend kbd { padding: 1px 4px; background: var(--p-surface-100); border: 1px solid var(--p-surface-300); border-radius: 3px; font-size: 0.7rem; }
 .legend .dot { display: inline-block; width: 12px; height: 12px; border-radius: 3px; border: 1px solid var(--p-surface-300); margin-right: 0.25rem; vertical-align: middle; }
 .bg-override { background: var(--p-primary-100); box-shadow: inset 0 -2px 0 var(--p-primary-500); }
+.bg-closed { background: var(--p-red-50); border-color: var(--p-red-300); }
 .bg-weekend { background: var(--p-yellow-50); }
 .bg-today { background: var(--p-primary-100); border-color: var(--p-primary-500); }
 </style>

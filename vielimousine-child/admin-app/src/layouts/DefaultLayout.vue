@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue';
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
 import { useRoute, useRouter, RouterLink, RouterView } from 'vue-router';
 import Menu from 'primevue/menu';
 import Button from 'primevue/button';
@@ -108,33 +108,50 @@ function isActive(path: string): boolean {
   return route.path === path || route.path.startsWith(path + '/');
 }
 
-onMounted(() => { lookup.ensureLoaded(); });
+let mediaQuery: MediaQueryList | null = null;
+function onMediaChange(e: MediaQueryList | MediaQueryListEvent) {
+  ui.setAutoCollapsed(e.matches);
+}
+
+onMounted(() => {
+  lookup.ensureLoaded();
+  if (typeof window !== 'undefined' && typeof window.matchMedia === 'function') {
+    mediaQuery = window.matchMedia('(max-width: 1024px)');
+    ui.setAutoCollapsed(mediaQuery.matches);
+    mediaQuery.addEventListener('change', onMediaChange);
+  }
+});
+
+onBeforeUnmount(() => {
+  mediaQuery?.removeEventListener('change', onMediaChange);
+});
 </script>
 
 <template>
   <div class="layout">
-    <aside class="sidebar" :class="{ collapsed: ui.sidebarCollapsed }" aria-label="Điều hướng chính">
+    <aside class="sidebar" :class="{ collapsed: ui.effectiveSidebarCollapsed }" aria-label="Điều hướng chính">
       <div class="sidebar-brand">
-        <RouterLink to="/dashboard" class="brand-link" :aria-label="ui.sidebarCollapsed ? 'Vielimousine' : ''">
+        <RouterLink to="/dashboard" class="brand-link" :aria-label="ui.effectiveSidebarCollapsed ? 'Vielimousine' : ''">
           <span class="brand-icon"><i class="pi pi-car" /></span>
-          <span v-if="!ui.sidebarCollapsed" class="brand-text">
+          <span v-if="!ui.effectiveSidebarCollapsed" class="brand-text">
             <span class="brand-name">Vielimousine</span>
             <span class="brand-sub">Admin Console</span>
           </span>
         </RouterLink>
         <Button
-          :icon="ui.sidebarCollapsed ? 'pi pi-chevron-right' : 'pi pi-chevron-left'"
+          v-if="!ui.autoCollapsed"
+          :icon="ui.effectiveSidebarCollapsed ? 'pi pi-chevron-right' : 'pi pi-chevron-left'"
           text rounded size="small"
-          :aria-label="ui.sidebarCollapsed ? 'Mở rộng menu' : 'Thu gọn menu'"
+          :aria-label="ui.effectiveSidebarCollapsed ? 'Mở rộng menu' : 'Thu gọn menu'"
           @click="ui.toggleSidebar()"
           class="sidebar-toggle"
-          v-tooltip.right="ui.sidebarCollapsed ? 'Mở rộng' : 'Thu gọn'"
+          v-tooltip.right="ui.effectiveSidebarCollapsed ? 'Mở rộng' : 'Thu gọn'"
         />
       </div>
 
       <nav class="sidebar-nav">
         <template v-for="group in groupedNav" :key="group.key">
-          <div v-if="!ui.sidebarCollapsed" class="nav-group-label">{{ group.label }}</div>
+          <div v-if="!ui.effectiveSidebarCollapsed" class="nav-group-label">{{ group.label }}</div>
           <div v-else class="nav-group-divider" role="separator" />
           <RouterLink
             v-for="m in group.items"
@@ -143,15 +160,15 @@ onMounted(() => { lookup.ensureLoaded(); });
             class="nav-link"
             :class="{ active: isActive(m.to) }"
             :aria-current="isActive(m.to) ? 'page' : undefined"
-            v-tooltip.right="ui.sidebarCollapsed ? m.label : ''"
+            v-tooltip.right="ui.effectiveSidebarCollapsed ? m.label : ''"
           >
             <i :class="m.icon" aria-hidden="true" />
-            <span v-if="!ui.sidebarCollapsed">{{ m.label }}</span>
+            <span v-if="!ui.effectiveSidebarCollapsed">{{ m.label }}</span>
           </RouterLink>
         </template>
       </nav>
 
-      <div class="sidebar-footer" v-if="!ui.sidebarCollapsed">
+      <div class="sidebar-footer" v-if="!ui.effectiveSidebarCollapsed">
         <span>v{{ appVersion }}</span>
         <span class="dot">·</span>
         <span>© {{ new Date().getFullYear() }} Vielimousine</span>
@@ -170,13 +187,6 @@ onMounted(() => { lookup.ensureLoaded(); });
             :aria-label="isDark ? 'Chuyển sang giao diện sáng' : 'Chuyển sang giao diện tối'"
             v-tooltip.bottom="isDark ? 'Chuyển sáng' : 'Chuyển tối'"
             @click="toggleTheme"
-            class="icon-btn"
-          />
-          <Button
-            icon="pi pi-bell"
-            text rounded
-            aria-label="Thông báo"
-            v-tooltip.bottom="'Thông báo'"
             class="icon-btn"
           />
           <button

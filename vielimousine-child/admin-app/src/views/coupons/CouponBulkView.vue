@@ -19,13 +19,15 @@ import { useUIStore } from '@/stores/ui.store';
 import { useLookupStore } from '@/stores/lookup.store';
 import { useNotify } from '@/composables/useNotify';
 import { useCsvExport } from '@/composables/useCsvExport';
-import { formatVND, formatDateTime } from '@/composables/useFormat';
+import { formatVND, formatDateTime, ymdLocal } from '@/composables/useFormat';
 import {
   CODE_MAX_LENGTH,
   MAX_QUANTITY,
   MAX_RANDOM_LENGTH,
   MIN_RANDOM_LENGTH,
   normalizeAffix,
+  parseLocalMysql,
+  toLocalMysql,
   validateBulkForm,
 } from './couponBulkForm';
 
@@ -69,20 +71,16 @@ const template = ref<CouponTemplate>({
   sales_only: false,
 });
 
-function toMysql(v: Date | null): string | null {
-  return v ? v.toISOString().slice(0, 19).replace('T', ' ') : null;
-}
-
 const validFromDate = computed({
-  get: () => (template.value.valid_from ? new Date(template.value.valid_from) : null),
+  get: () => parseLocalMysql(template.value.valid_from),
   set: (v: Date | null) => {
-    template.value.valid_from = toMysql(v);
+    template.value.valid_from = toLocalMysql(v);
   },
 });
 const validToDate = computed({
-  get: () => (template.value.valid_to ? new Date(template.value.valid_to) : null),
+  get: () => parseLocalMysql(template.value.valid_to),
   set: (v: Date | null) => {
-    template.value.valid_to = toMysql(v);
+    template.value.valid_to = toLocalMysql(v);
   },
 });
 
@@ -106,6 +104,7 @@ const codePreview = computed(
 
 const formError = computed(() =>
   validateBulkForm({
+    quantity: quantity.value,
     prefix: prefix.value,
     suffix: suffix.value,
     randomLength: randomLength.value,
@@ -148,7 +147,7 @@ async function generate() {
 function exportCsv() {
   try {
     csv.downloadCsv(
-      `vie-coupons-${new Date().toISOString().slice(0, 10)}.csv`,
+      `vie-coupons-${ymdLocal(new Date())}.csv`,
       ['Code', 'Loại', 'Giá trị', 'Giảm tối đa', 'Đơn tối thiểu', 'Lượt dùng', 'Hiệu lực từ', 'Hiệu lực đến'],
       created.value.map((c) => [
         c.code,
@@ -232,7 +231,11 @@ function copyCodes() {
           </div>
           <div class="field">
             <label>Giá trị {{ template.type === 'percentage' ? '(%)' : '(VND)' }}</label>
-            <InputNumber v-model="template.value" :min="0" />
+            <InputNumber
+              v-model="template.value"
+              :min="template.type === 'percentage' ? 1 : 0"
+              :max="template.type === 'percentage' ? 100 : undefined"
+            />
           </div>
           <div class="field">
             <label>Giảm tối đa (VND) — chỉ áp dụng cho %</label>
@@ -316,7 +319,7 @@ function copyCodes() {
       <template #footer>
         <div class="actions">
           <Button
-            :label="`Sinh ${quantity} mã`"
+            :label="`Sinh ${quantity ?? 0} mã`"
             icon="pi pi-bolt"
             :loading="generating"
             :disabled="formError !== null"

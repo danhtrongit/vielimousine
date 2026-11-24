@@ -4,16 +4,19 @@ import Card from 'primevue/card';
 import Chart from 'primevue/chart';
 import Button from 'primevue/button';
 import { useCsvExport } from '@/composables/useCsvExport';
-import { formatVND } from '@/composables/useFormat';
+import { useCostVisibility } from '@/composables/useCostVisibility';
+import { formatVND, ymdLocal } from '@/composables/useFormat';
 import { useNotify } from '@/composables/useNotify';
+import { countsAsRevenue } from './reportHelpers';
 import type { Order } from '@/types/order';
 
 const props = defineProps<{ orders: Order[] }>();
 const csv = useCsvExport();
 const notify = useNotify();
+const { canViewCost } = useCostVisibility();
 
-// Match Dashboard logic: filter out cancelled orders
-const filtered = computed(() => props.orders.filter((o) => o.status !== 'cancelled'));
+// Exclude draft, cancelled, no_show from revenue totals.
+const filtered = computed(() => props.orders.filter(countsAsRevenue));
 
 const summary = computed(() => {
   const f = filtered.value;
@@ -72,17 +75,19 @@ const chartOptions = {
 function exportCsv() {
   try {
     const s = summary.value;
+    const rows: unknown[][] = [
+      ['Tổng số đơn', s.orders],
+      ['Doanh thu', s.revenue],
+      ['Đã thu', s.paid],
+      ['Còn phải thu', s.outstanding],
+      ...(canViewCost.value
+        ? [['Chi phí', s.cost], ['Lợi nhuận', s.profit]]
+        : []),
+    ];
     csv.downloadCsv(
-      `vie-revenue-${new Date().toISOString().slice(0, 10)}.csv`,
+      `vie-revenue-${ymdLocal(new Date())}.csv`,
       ['Chỉ tiêu', 'Giá trị'],
-      [
-        ['Tổng số đơn (không tính hủy)', s.orders],
-        ['Doanh thu', s.revenue],
-        ['Đã thu', s.paid],
-        ['Còn phải thu', s.outstanding],
-        ['Chi phí', s.cost],
-        ['Lợi nhuận', s.profit],
-      ]
+      rows
     );
     notify.success('Đã xuất CSV');
   } catch (e) {
@@ -106,10 +111,10 @@ function exportCsv() {
       <Card class="metric"><template #title>Còn phải thu</template>
         <template #content><div class="value warn">{{ formatVND(summary.outstanding) }}</div></template>
       </Card>
-      <Card class="metric"><template #title>Chi phí</template>
+      <Card v-if="canViewCost" class="metric"><template #title>Chi phí</template>
         <template #content><div class="value">{{ formatVND(summary.cost) }}</div></template>
       </Card>
-      <Card class="metric"><template #title>Lợi nhuận</template>
+      <Card v-if="canViewCost" class="metric"><template #title>Lợi nhuận</template>
         <template #content><div class="value primary">{{ formatVND(summary.profit) }}</div></template>
       </Card>
     </div>

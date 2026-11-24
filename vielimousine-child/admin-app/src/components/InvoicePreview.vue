@@ -26,21 +26,28 @@ const dayMonthYear = computed(() => {
 
 const totalsRaw = computed(() => {
   const o = order.value;
-  const total = Number(o.total ?? 0);
-  const discount = Number(o.discount ?? 0);
-  const tax = Number(o.tax ?? 0);
-  const paid = Number(o.paid_amount ?? 0);
-  const vatRate = Number(cfg.value.vat_rate ?? 0);
-  const subtotal = Number(o.subtotal ?? 0);
+  const total = Math.max(0, Math.round(Number(o.total ?? 0)));
+  const rawSubtotal = Math.max(0, Math.round(Number(o.subtotal ?? 0)));
+  const rawDiscount = Math.max(0, Math.round(Number(o.discount ?? 0)));
+  const tax = Math.max(0, Math.round(Number(o.tax ?? 0)));
+  const paid = Math.max(0, Math.round(Number(o.paid_amount ?? 0)));
+  const vatRate = Math.max(0, Math.round(Number(cfg.value.vat_rate ?? 0)));
 
-  // For tax invoice: split total → pre-tax + VAT
-  let preTax = total - tax;
-  let taxAmount = tax;
-  if (isTax.value && taxAmount === 0 && vatRate > 0) {
-    const base = Math.max(0, subtotal - discount);
-    taxAmount = Math.round((base * vatRate) / 100);
-    preTax = Math.max(0, total - taxAmount);
+  // Mirror tax-invoice.php invariants: subtotal - discount === total, preTax + vat === total.
+  let subtotal = rawSubtotal;
+  let discount = rawDiscount;
+  if (isTax.value) {
+    if (rawSubtotal > 0 && rawSubtotal >= total) {
+      subtotal = rawSubtotal;
+      discount = subtotal - total;
+    } else {
+      discount = rawDiscount;
+      subtotal = total + discount;
+    }
   }
+
+  const preTax = isTax.value ? Math.round((total * 100) / (100 + vatRate)) : total;
+  const taxAmount = isTax.value ? total - preTax : tax;
 
   return {
     subtotal,
@@ -54,12 +61,65 @@ const totalsRaw = computed(() => {
   };
 });
 
+interface CustomerVatInfo {
+  company_name: string;
+  tax_code: string;
+  address: string;
+}
+
+const customerVat = computed<CustomerVatInfo | null>(() => {
+  const raw = order.value.customer_vat;
+  if (!raw) return null;
+  let obj: Record<string, unknown> | null = null;
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    try {
+      const parsed = JSON.parse(trimmed);
+      obj = parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+        ? (parsed as Record<string, unknown>)
+        : { tax_code: trimmed };
+    } catch {
+      obj = { tax_code: trimmed };
+    }
+  } else if (typeof raw === 'object' && !Array.isArray(raw)) {
+    obj = raw as Record<string, unknown>;
+  }
+  if (!obj) return null;
+  const norm: CustomerVatInfo = {
+    company_name: obj.company_name != null ? String(obj.company_name).trim() : '',
+    tax_code: obj.tax_code != null ? String(obj.tax_code).trim() : '',
+    address: obj.address != null ? String(obj.address).trim() : '',
+  };
+  return (norm.company_name || norm.tax_code || norm.address) ? norm : null;
+});
+
 function bookingTypeLabel(t: string) {
   return t === 'combo' ? 'Combo phòng + vé xe' : 'Chỉ phòng';
 }
 
+function unitLabel(it: Record<string, any>): string {
+  const type = String(it.item_type || it.type || it.booking_type || '').toLowerCase();
+  if (type === 'ticket' || type === 've') return 'Vé';
+  const raw = typeof it.unit_label === 'string' ? it.unit_label.trim() : '';
+  if (raw) {
+    if (type === 'combo' && raw.toLowerCase() === 'đêm') return 'Phòng';
+    return raw.charAt(0).toUpperCase() + raw.slice(1);
+  }
+  if (type === 'night' || type === 'room_night') return 'Đêm';
+  return 'Phòng';
+}
+
+function grossLine(it: Record<string, any>): number {
+  return Math.round(Number(it.line_total ?? 0) + Number(it.line_discount ?? 0));
+}
+
+function displayLineTotal(it: Record<string, any>): number {
+  return isTax.value ? grossLine(it) : Math.round(Number(it.line_total ?? 0));
+}
+
 function unitPrice(it: any): number {
-  const lt = Number(it.line_total ?? 0);
+  const lt = grossLine(it);
   const qty = Number(it.quantity ?? 1);
   return qty > 0 ? Math.round(lt / qty) : lt;
 }
@@ -121,9 +181,17 @@ function unitPrice(it: any): number {
           <span class="kv-l">Email:</span><span class="kv-v">{{ order.customer_email }}</span>
         </div>
       </div>
-      <div v-if="isTax && order.customer_vat" class="kv-row">
-        <div class="kv kv-wide"><span class="kv-l">Mã số thuế khách hàng:</span><span class="kv-v">{{ order.customer_vat }}</span></div>
-      </div>
+      <template v-if="isTax && customerVat">
+        <div v-if="customerVat.company_name" class="kv-row">
+          <div class="kv kv-wide"><span class="kv-l">Đơn vị mua hàng:</span><span class="kv-v">{{ customerVat.company_name }}</span></div>
+        </div>
+        <div v-if="customerVat.tax_code" class="kv-row">
+          <div class="kv kv-wide"><span class="kv-l">MST khách hàng:</span><span class="kv-v">{{ customerVat.tax_code }}</span></div>
+        </div>
+        <div v-if="customerVat.address" class="kv-row">
+          <div class="kv kv-wide"><span class="kv-l">Địa chỉ xuất hoá đơn:</span><span class="kv-v">{{ customerVat.address }}</span></div>
+        </div>
+      </template>
       <div class="kv-row">
         <div class="kv"><span class="kv-l">Nhận phòng:</span><span class="kv-v">{{ formatDate(order.checkin) }}</span></div>
         <div class="kv"><span class="kv-l">Trả phòng:</span><span class="kv-v">{{ formatDate(order.checkout) }}</span></div>
@@ -165,11 +233,11 @@ function unitPrice(it: any): number {
               <span v-if="isTax">{{ formatDate(it.checkin) }} → {{ formatDate(it.checkout) }}</span>
             </div>
           </td>
-          <td class="c-unit">Đêm</td>
+          <td class="c-unit">{{ unitLabel(it) }}</td>
           <td class="c-qty">{{ it.quantity }}</td>
           <td v-if="isTax" class="c-unit-price num">{{ formatVND(unitPrice(it)) }}</td>
           <td v-if="isTax" class="c-vat">{{ totalsRaw.vatRate }}%</td>
-          <td class="c-total num">{{ formatVND(it.line_total) }}</td>
+          <td class="c-total num">{{ formatVND(displayLineTotal(it)) }}</td>
         </tr>
       </tbody>
     </table>
@@ -177,34 +245,40 @@ function unitPrice(it: any): number {
     <!-- ============== TOTALS ============== -->
     <section class="totals-section">
       <table class="totals">
-        <tr v-if="isTax">
-          <td class="t-l">Cộng tiền hàng:</td>
-          <td class="t-v">{{ formatVND(totalsRaw.preTax) }}</td>
-        </tr>
-        <tr v-else>
-          <td class="t-l">Tạm tính:</td>
-          <td class="t-v">{{ formatVND(totalsRaw.subtotal) }}</td>
-        </tr>
-        <tr v-if="totalsRaw.discount > 0">
-          <td class="t-l">Giảm giá:</td>
-          <td class="t-v">−{{ formatVND(totalsRaw.discount) }}</td>
-        </tr>
-        <tr v-if="isTax">
-          <td class="t-l">Thuế GTGT ({{ totalsRaw.vatRate }}%):</td>
-          <td class="t-v">{{ formatVND(totalsRaw.tax) }}</td>
-        </tr>
-        <tr class="t-grand">
-          <td class="t-l">TỔNG CỘNG{{ isTax ? ' THANH TOÁN' : '' }}:</td>
-          <td class="t-v">{{ formatVND(totalsRaw.total) }}</td>
-        </tr>
-        <tr v-if="!isTax">
-          <td class="t-l">Đã thanh toán:</td>
-          <td class="t-v t-paid">{{ formatVND(totalsRaw.paid) }}</td>
-        </tr>
-        <tr v-if="!isTax && totalsRaw.remaining > 0">
-          <td class="t-l">Còn lại:</td>
-          <td class="t-v t-remain">{{ formatVND(totalsRaw.remaining) }}</td>
-        </tr>
+        <tbody>
+          <tr v-if="isTax">
+            <td class="t-l">Tạm tính (trước giảm giá):</td>
+            <td class="t-v">{{ formatVND(totalsRaw.subtotal) }}</td>
+          </tr>
+          <tr v-else>
+            <td class="t-l">Tạm tính:</td>
+            <td class="t-v">{{ formatVND(totalsRaw.subtotal) }}</td>
+          </tr>
+          <tr v-if="totalsRaw.discount > 0">
+            <td class="t-l">Giảm giá:</td>
+            <td class="t-v">−{{ formatVND(totalsRaw.discount) }}</td>
+          </tr>
+          <tr v-if="isTax">
+            <td class="t-l">Cộng tiền hàng (chưa VAT):</td>
+            <td class="t-v">{{ formatVND(totalsRaw.preTax) }}</td>
+          </tr>
+          <tr v-if="isTax">
+            <td class="t-l">Thuế GTGT ({{ totalsRaw.vatRate }}%):</td>
+            <td class="t-v">{{ formatVND(totalsRaw.tax) }}</td>
+          </tr>
+          <tr class="t-grand">
+            <td class="t-l">TỔNG CỘNG{{ isTax ? ' THANH TOÁN' : '' }}:</td>
+            <td class="t-v">{{ formatVND(totalsRaw.total) }}</td>
+          </tr>
+          <tr v-if="!isTax">
+            <td class="t-l">Đã thanh toán:</td>
+            <td class="t-v t-paid">{{ formatVND(totalsRaw.paid) }}</td>
+          </tr>
+          <tr v-if="!isTax && totalsRaw.remaining > 0">
+            <td class="t-l">Còn lại:</td>
+            <td class="t-v t-remain">{{ formatVND(totalsRaw.remaining) }}</td>
+          </tr>
+        </tbody>
       </table>
     </section>
 

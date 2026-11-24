@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue';
+import { computed, onMounted, ref, watch } from 'vue';
 import { useRoute, useRouter } from 'vue-router';
 import Card from 'primevue/card';
 import Tabs from 'primevue/tabs';
@@ -24,6 +24,7 @@ import { useUIStore } from '@/stores/ui.store';
 import { useLookupStore } from '@/stores/lookup.store';
 import { useNotify } from '@/composables/useNotify';
 import { formatVND, formatDateTime } from '@/composables/useFormat';
+import { parseLocalMysql, toLocalMysql, validateCouponFields } from './couponBulkForm';
 
 const route = useRoute();
 const router = useRouter();
@@ -34,37 +35,41 @@ const notify = useNotify();
 const isNew = computed(() => route.params.id === 'new');
 const id = computed(() => (isNew.value ? 0 : Number(route.params.id)));
 
+function blankCoupon(): Partial<Coupon> {
+  return {
+    code: '',
+    description: '',
+    type: 'percentage',
+    value: 10,
+    min_order: 0,
+    max_discount: null,
+    usage_limit: null,
+    usage_limit_per_user: null,
+    valid_from: null,
+    valid_to: null,
+    hotel_ids: [],
+    room_ids: [],
+    booking_types: [],
+    is_active: true,
+    sales_only: false,
+  };
+}
+
 const loading = ref(true);
 const saving = ref(false);
-const coupon = ref<Partial<Coupon>>({
-  code: '',
-  description: '',
-  type: 'percentage',
-  value: 10,
-  min_order: 0,
-  max_discount: null,
-  usage_limit: null,
-  usage_limit_per_user: null,
-  valid_from: null,
-  valid_to: null,
-  hotel_ids: [],
-  room_ids: [],
-  booking_types: [],
-  is_active: true,
-  sales_only: false,
-});
+const coupon = ref<Partial<Coupon>>(blankCoupon());
 const usage = ref<CouponUsage[]>([]);
 
 const validFromDate = computed({
-  get: () => (coupon.value.valid_from ? new Date(coupon.value.valid_from) : null),
+  get: () => parseLocalMysql(coupon.value.valid_from),
   set: (v: Date | null) => {
-    coupon.value.valid_from = v ? v.toISOString().slice(0, 19).replace('T', ' ') : null;
+    coupon.value.valid_from = toLocalMysql(v);
   },
 });
 const validToDate = computed({
-  get: () => (coupon.value.valid_to ? new Date(coupon.value.valid_to) : null),
+  get: () => parseLocalMysql(coupon.value.valid_to),
   set: (v: Date | null) => {
-    coupon.value.valid_to = v ? v.toISOString().slice(0, 19).replace('T', ' ') : null;
+    coupon.value.valid_to = toLocalMysql(v);
   },
 });
 
@@ -89,6 +94,8 @@ async function load() {
       const usageResp = await couponUsageApi.list({ coupon_id: id.value, per_page: 100 });
       usage.value = usageResp.data;
     } else {
+      coupon.value = blankCoupon();
+      usage.value = [];
       ui.setBreadcrumb([
         { label: 'Mã giảm giá', to: '/coupons' },
         { label: 'Tạo mới' },
@@ -102,18 +109,27 @@ async function load() {
 }
 
 onMounted(load);
+watch(() => route.params.id, (next, prev) => {
+  if (next !== prev) void load();
+});
 
 async function save() {
-  if (!coupon.value.code || !coupon.value.type || coupon.value.value === undefined) {
+  if (!coupon.value.code?.trim() || !coupon.value.type || coupon.value.value === undefined || coupon.value.value === null) {
     notify.warn('Vui lòng nhập đủ Code, Loại, Giá trị');
+    return;
+  }
+  const validationError = validateCouponFields(coupon.value);
+  if (validationError) {
+    notify.warn('Dữ liệu chưa hợp lệ', validationError);
     return;
   }
   saving.value = true;
   try {
     if (isNew.value) {
       const resp = await couponsApi.create(coupon.value);
+      coupon.value = resp.data;
       notify.success('Đã tạo mã');
-      router.replace(`/coupons/${resp.data.id}`);
+      await router.replace(`/coupons/${resp.data.id}`);
     } else {
       await couponsApi.update(id.value, coupon.value);
       notify.success('Đã lưu');
@@ -144,7 +160,7 @@ const TYPES = [
     <Tabs value="info">
       <TabList>
         <Tab value="info">Thông tin</Tab>
-        <Tab value="scope" :disabled="isNew">Phạm vi</Tab>
+        <Tab value="scope">Phạm vi</Tab>
         <Tab value="usage" :disabled="isNew">Lịch sử dùng</Tab>
       </TabList>
       <TabPanels>
@@ -162,7 +178,7 @@ const TYPES = [
               </div>
               <div class="field">
                 <label>Giá trị {{ coupon.type === 'percentage' ? '(%)' : '(VND)' }}</label>
-                <InputNumber v-model="coupon.value" :min="0" />
+                <InputNumber v-model="coupon.value" :min="coupon.type === 'percentage' ? 1 : 0" :max="coupon.type === 'percentage' ? 100 : undefined" />
               </div>
               <div class="field">
                 <label>Giảm tối đa (VND) — chỉ áp dụng cho %</label>

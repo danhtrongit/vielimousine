@@ -34,7 +34,8 @@ export interface Order {
   pickup: Record<string, unknown> | null;
   dropoff: Record<string, unknown> | null;
   customer_vat: Record<string, unknown> | null;
-  draft_payload: Record<string, unknown> | null;
+  draft_payload: OrderDraftPayload | Record<string, unknown> | null;
+  booking_quote_id?: number | null;
   created_at: string;
   hotel_names: string;
   hotel_subtotal: number;
@@ -79,6 +80,10 @@ export interface Payment {
   note: string | null;
   paid_at: string | null;
   created_at: string;
+  sales_user_id?: number | null;
+  source?: string | null;
+  order_created_at?: string | null;
+  hotel_ids?: number[];
 }
 
 export interface Customer {
@@ -87,6 +92,68 @@ export interface Customer {
   name: string;
   email: string | null;
   booking_count: number;
+}
+
+export interface OrderWizardItem {
+  room_id: number | null;
+  booking_type: 'room' | 'combo';
+  checkin: string;
+  checkout: string;
+  adults: number;
+  child_ages: number[];
+  user_rooms: number;
+}
+
+export interface OrderDraftWizardPayload {
+  booking_quote_id?: number | null;
+  manual_discount?: number;
+  quote_discount?: number;
+  quote_paid_amount?: number;
+  sales_user_id?: number | null;
+  customer: {
+    id?: number | null;
+    customer_id?: number | null;
+    phone: string;
+    name: string;
+    email: string;
+  };
+  item: OrderWizardItem;
+  items?: OrderWizardItem[];
+  couponCode: string;
+  source: string;
+  customerNote: string;
+}
+
+export interface OrderDraftPayload {
+  booking_quote_id?: number | null;
+  quote_id?: number | null;
+  quote_code?: string;
+  quote_public_id?: string;
+  sales_user_id?: number | null;
+  customer_id?: number | null;
+  manual_discount?: number;
+  quote_discount?: number;
+  quote_paid_amount?: number;
+  quote_remaining_amount?: number;
+  quote_payment_status?: string;
+  wizard?: OrderDraftWizardPayload;
+  stepIndex?: number;
+}
+
+export interface OrderCreatePayload {
+  customer: {
+    phone: string;
+    name: string;
+    email?: string | null;
+  };
+  source: string;
+  customer_note?: string | null;
+  items: OrderWizardItem[];
+  coupon_code?: string | null;
+  booking_quote_id?: number;
+  manual_discount?: number;
+  draft_id?: number;
+  sales_user_id?: number;
 }
 
 export interface OrderDetail extends Order {

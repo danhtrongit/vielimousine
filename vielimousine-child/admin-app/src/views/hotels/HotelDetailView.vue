@@ -1,6 +1,6 @@
 <script setup lang="ts">
-import { computed, onMounted, ref } from 'vue';
-import { useRoute } from 'vue-router';
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
+import { onBeforeRouteLeave, useRoute, useRouter } from 'vue-router';
 import Card from 'primevue/card';
 import Tabs from 'primevue/tabs';
 import TabList from 'primevue/tablist';
@@ -18,6 +18,7 @@ import ProgressSpinner from 'primevue/progressspinner';
 import { hotelsApi, roomsApi } from '@/api/hotels.api';
 import { mediaApi } from '@/api/media.api';
 import { useUIStore } from '@/stores/ui.store';
+import { useLookupStore } from '@/stores/lookup.store';
 import { useAuthStore } from '@/stores/auth.store';
 import { useNotify } from '@/composables/useNotify';
 import { formatVND, decodeEntities } from '@/composables/useFormat';
@@ -26,9 +27,12 @@ import type { MediaItem } from '@/types/media';
 import MediaPickerDialog from '@/components/media/MediaPickerDialog.vue';
 import MediaThumb from '@/components/media/MediaThumb.vue';
 import PageHeader from '@/components/PageHeader.vue';
+import EmptyState from '@/components/EmptyState.vue';
 
 const route = useRoute();
+const router = useRouter();
 const ui = useUIStore();
+const lookup = useLookupStore();
 const auth = useAuthStore();
 const notify = useNotify();
 
@@ -49,6 +53,53 @@ const breakfastOptions = [
 // Policy texts (free-form)
 const pricingPolicyText = ref('');
 const cancellationPolicyText = ref('');
+
+// Dirty-state snapshots (per section so saving one tab does not clobber another)
+const savedInfo = ref('');
+const savedMedia = ref('');
+const savedPolicy = ref('');
+
+function infoSnapshot(h: Hotel): string {
+  return JSON.stringify({
+    name: h.name,
+    address: h.address,
+    city: h.city,
+    contact_phone: h.contact_phone,
+    contact_email: h.contact_email,
+    star_rating: h.star_rating,
+    breakfast_type: h.breakfast_type,
+    default_ticket_price: h.default_ticket_price,
+    ticket_free_children_count: h.ticket_free_children_count,
+    ticket_free_children_max_age: h.ticket_free_children_max_age,
+  });
+}
+function mediaSnapshot(h: Hotel): string {
+  return JSON.stringify({ thumbnail_id: h.thumbnail_id, gallery: h.gallery ?? [] });
+}
+function policySnapshot(): string {
+  return JSON.stringify({ pricing: pricingPolicyText.value, cancellation: cancellationPolicyText.value });
+}
+
+const isDirty = computed(() =>
+  hotel.value !== null &&
+  (infoSnapshot(hotel.value) !== savedInfo.value ||
+    mediaSnapshot(hotel.value) !== savedMedia.value ||
+    policySnapshot() !== savedPolicy.value),
+);
+
+function beforeUnloadHandler(e: BeforeUnloadEvent) {
+  if (isDirty.value) {
+    e.preventDefault();
+    e.returnValue = '';
+  }
+}
+
+onBeforeRouteLeave(() => {
+  if (isDirty.value) {
+    return window.confirm('Còn thay đổi chưa lưu. Rời trang và bỏ thay đổi?');
+  }
+  return true;
+});
 
 // Media picker state
 const pickerVisible = ref(false);
@@ -107,6 +158,8 @@ async function saveMedia() {
       thumbnail_id: hotel.value.thumbnail_id,
       gallery: hotel.value.gallery,
     });
+    savedMedia.value = mediaSnapshot(hotel.value);
+    await lookup.refresh();
     notify.success('Đã lưu hình ảnh');
   } catch (e) {
     notify.apiError(e);
@@ -130,6 +183,9 @@ async function load() {
     rooms.value = rResp.data.map((r) => ({ ...r, name: decodeEntities(r.name) }));
     pricingPolicyText.value = hotel.value.pricing_policy?.text ?? '';
     cancellationPolicyText.value = hotel.value.cancellation_policy?.text ?? '';
+    savedInfo.value = infoSnapshot(hotel.value);
+    savedMedia.value = mediaSnapshot(hotel.value);
+    savedPolicy.value = policySnapshot();
     ui.setBreadcrumb([
       { label: 'Khách sạn', to: '/hotels' },
       { label: hotel.value.name },
@@ -147,7 +203,14 @@ async function load() {
   }
 }
 
-onMounted(load);
+onMounted(() => {
+  window.addEventListener('beforeunload', beforeUnloadHandler);
+  void load();
+});
+
+onBeforeUnmount(() => {
+  window.removeEventListener('beforeunload', beforeUnloadHandler);
+});
 
 async function saveInfo() {
   if (!hotel.value) return;
@@ -170,6 +233,12 @@ async function saveInfo() {
           }
         : {}),
     });
+    savedInfo.value = infoSnapshot(hotel.value);
+    ui.setBreadcrumb([
+      { label: 'Khách sạn', to: '/hotels' },
+      { label: hotel.value.name },
+    ]);
+    await lookup.refresh();
     notify.success('Đã lưu thông tin');
   } catch (e) {
     notify.apiError(e);
@@ -182,12 +251,14 @@ async function savePolicy() {
   if (!hotel.value) return;
   saving.value = true;
   try {
-    await hotelsApi.update(id.value, {
+    const resp = await hotelsApi.update(id.value, {
       pricing_policy: { text: pricingPolicyText.value },
       cancellation_policy: { text: cancellationPolicyText.value },
     });
+    hotel.value.pricing_policy = resp.data?.pricing_policy ?? { text: pricingPolicyText.value };
+    hotel.value.cancellation_policy = resp.data?.cancellation_policy ?? { text: cancellationPolicyText.value };
+    savedPolicy.value = policySnapshot();
     notify.success('Đã lưu chính sách');
-    await load();
   } catch (e) {
     notify.apiError(e);
   } finally {
@@ -324,7 +395,7 @@ async function savePolicy() {
           </Column>
           <Column field="name" header="Tên phòng">
             <template #body="{ data }">
-              <div class="room-name">{{ data.name }}</div>
+              <RouterLink :to="`/rooms/${data.id}`" class="link">{{ data.name }}</RouterLink>
             </template>
           </Column>
           <Column header="Sức chứa">
@@ -375,6 +446,14 @@ async function savePolicy() {
       </TabPanels>
     </Tabs>
   </div>
+  <EmptyState
+    v-else
+    icon="pi pi-building"
+    title="Không tìm thấy khách sạn"
+    description="Khách sạn không tồn tại hoặc không thể tải dữ liệu."
+  >
+    <Button label="Quay lại danh sách" icon="pi pi-arrow-left" outlined @click="router.push('/hotels')" />
+  </EmptyState>
 </template>
 
 <style scoped>
@@ -397,14 +476,15 @@ async function savePolicy() {
 }
 .room-thumb img { width: 100%; height: 100%; object-fit: cover; display: block; }
 .room-thumb-empty { color: var(--p-text-muted-color); font-size: 1.4rem; }
-.room-name { font-weight: 600; }
-.room-cap { display: flex; flex-direction: column; gap: 0.2rem; font-size: 0.85rem; color: #4b5563; }
+.link { color: var(--p-primary-600); font-weight: 600; text-decoration: none; }
+.link:hover { text-decoration: underline; }
+.room-cap { display: flex; flex-direction: column; gap: 0.2rem; font-size: 0.85rem; color: var(--p-text-muted-color); }
 .room-cap > span { display: inline-flex; align-items: center; gap: 0.35rem; }
 .room-cap .pi { color: var(--p-primary-color); font-size: 0.85rem; }
 .room-status {
   display: inline-flex; align-items: center; gap: 0.3rem;
   padding: 0.15rem 0.55rem; border-radius: 999px; font-size: 0.78rem; font-weight: 500;
 }
-.room-status-on { background: #dcfce7; color: #166534; }
-.room-status-off { background: #f3f4f6; color: #6b7280; }
+.room-status-on { background: var(--app-tint-success); color: var(--app-on-tint-success); }
+.room-status-off { background: var(--app-tint-neutral); color: var(--app-on-tint-neutral); }
 </style>

@@ -19,7 +19,11 @@ async function retry() {
   try {
     const r = await fetch('/wp-json/vie/v1/health', { cache: 'no-store' });
     if (r.ok) {
-      location.href = '/vie-admin/dashboard';
+      const from = route.query.from;
+      const target = typeof from === 'string' && from.startsWith('/vie-admin/') && !from.startsWith('//') && !from.startsWith('/vie-admin/503')
+        ? from
+        : '/vie-admin/dashboard';
+      location.href = target;
       return;
     }
   } catch { /* still down */ }

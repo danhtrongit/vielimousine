@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onMounted, ref, watch } from 'vue';
+import { computed, onMounted, ref, watch } from 'vue';
 import Card from 'primevue/card';
 import Chart from 'primevue/chart';
 import DataTable from 'primevue/datatable';
@@ -7,7 +7,8 @@ import Column from 'primevue/column';
 import Button from 'primevue/button';
 import ProgressSpinner from 'primevue/progressspinner';
 import { useCsvExport } from '@/composables/useCsvExport';
-import { formatVND } from '@/composables/useFormat';
+import { useCostVisibility } from '@/composables/useCostVisibility';
+import { formatVND, ymdLocal } from '@/composables/useFormat';
 import { useNotify } from '@/composables/useNotify';
 import { reportsApi, type ByHotelRow } from '@/api/reports.api';
 
@@ -21,6 +22,7 @@ const props = defineProps<{
 
 const csv = useCsvExport();
 const notify = useNotify();
+const { canViewCost } = useCostVisibility();
 
 const rows = ref<ByHotelRow[]>([]);
 const loading = ref(false);
@@ -46,25 +48,27 @@ async function fetchData() {
 onMounted(fetchData);
 watch(() => [props.dateFrom, props.dateTo, props.hotelIds, props.salesUserIds, props.sources], fetchData, { deep: true });
 
-const chartData = (() => ({
-  get value() {
-    return {
-      labels: rows.value.slice(0, 10).map((r) => r.hotel_name),
-      datasets: [
-        {
-          label: 'Doanh thu',
-          data: rows.value.slice(0, 10).map((r) => r.revenue),
-          backgroundColor: '#00a651',
-        },
-        {
+const chartData = computed(() => {
+  const top = rows.value.slice(0, 10);
+  const datasets = [
+    {
+      label: 'Doanh thu',
+      data: top.map((r) => r.revenue),
+      backgroundColor: '#00a651',
+    },
+    ...(canViewCost.value
+      ? [{
           label: 'Lợi nhuận',
-          data: rows.value.slice(0, 10).map((r) => r.profit),
+          data: top.map((r) => r.profit),
           backgroundColor: '#3b82f6',
-        },
-      ],
-    };
-  },
-}))();
+        }]
+      : []),
+  ];
+  return {
+    labels: top.map((r) => r.hotel_name),
+    datasets,
+  };
+});
 
 const chartOptions = {
   responsive: true,
@@ -75,10 +79,17 @@ const chartOptions = {
 
 function exportCsv() {
   try {
+    const withCost = canViewCost.value;
     csv.downloadCsv(
-      `vie-by-hotel-${new Date().toISOString().slice(0, 10)}.csv`,
-      ['Khách sạn', 'Số đơn', 'Doanh thu', 'Giá vốn', 'Lợi nhuận'],
-      rows.value.map((r) => [r.hotel_name, r.orders, r.revenue, r.cost, r.profit]),
+      `vie-by-hotel-${ymdLocal(new Date())}.csv`,
+      withCost
+        ? ['Khách sạn', 'Số đơn', 'Doanh thu', 'Giá vốn', 'Lợi nhuận']
+        : ['Khách sạn', 'Số đơn', 'Doanh thu'],
+      rows.value.map((r) =>
+        withCost
+          ? [r.hotel_name, r.orders, r.revenue, r.cost, r.profit]
+          : [r.hotel_name, r.orders, r.revenue],
+      ),
     );
     notify.success('Đã xuất CSV');
   } catch (e) {
@@ -96,9 +107,9 @@ function exportCsv() {
     <div v-if="loading" class="loading"><ProgressSpinner style="width: 32px; height: 32px" /></div>
 
     <Card v-else>
-      <template #title>Top 10 doanh thu / lợi nhuận theo khách sạn</template>
+      <template #title>{{ canViewCost ? 'Top 10 doanh thu / lợi nhuận theo khách sạn' : 'Top 10 doanh thu theo khách sạn' }}</template>
       <template #content>
-        <div class="chart-wrap"><Chart type="bar" :data="chartData.value" :options="chartOptions" /></div>
+        <div class="chart-wrap"><Chart type="bar" :data="chartData" :options="chartOptions" /></div>
       </template>
     </Card>
 
@@ -108,13 +119,13 @@ function exportCsv() {
         <DataTable :value="rows" :empty-message="'Không có dữ liệu'">
           <Column field="hotel_name" header="Khách sạn" />
           <Column field="orders" header="Số đơn" sortable />
-          <Column header="Doanh thu" sortable>
+          <Column field="revenue" header="Doanh thu" sortable>
             <template #body="{ data }">{{ formatVND(data.revenue) }}</template>
           </Column>
-          <Column header="Giá vốn">
+          <Column v-if="canViewCost" field="cost" header="Giá vốn">
             <template #body="{ data }">{{ formatVND(data.cost) }}</template>
           </Column>
-          <Column header="Lợi nhuận">
+          <Column v-if="canViewCost" field="profit" header="Lợi nhuận">
             <template #body="{ data }">
               <span :class="{ 'text-negative': data.profit < 0 }">{{ formatVND(data.profit) }}</span>
             </template>

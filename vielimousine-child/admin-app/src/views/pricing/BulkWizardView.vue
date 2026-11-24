@@ -46,11 +46,18 @@ const scope = ref({
 });
 
 const values = ref({
-  price: 1500000,
-  extra_adult_price: 300000,
-  stock: 10,
+  price: null as number | null,
+  extra_adult_price: null as number | null,
+  stock: null as number | null,
   is_active: true,
   source: 'manual' as 'manual' | 'weekday_rule' | 'holiday_override' | 'import',
+});
+
+const applyFields = ref({
+  price: false,
+  extra_adult_price: false,
+  stock: false,
+  is_active: false,
 });
 
 const WEEKDAYS = [
@@ -96,12 +103,50 @@ const dateCount = computed(() => {
 
 const cellCount = computed(() => scope.value.room_ids.length * dateCount.value);
 
+const bulkValuesPayload = computed(() => {
+  const payload: Record<string, unknown> = {};
+  if (applyFields.value.price && values.value.price !== null) {
+    payload.price = values.value.price;
+  }
+  if (applyFields.value.extra_adult_price && values.value.extra_adult_price !== null) {
+    payload.extra_adult_price = values.value.extra_adult_price;
+  }
+  if (applyFields.value.stock && values.value.stock !== null) {
+    payload.stock = values.value.stock;
+  }
+  if (applyFields.value.is_active) {
+    payload.is_active = values.value.is_active;
+  }
+  if (Object.keys(payload).length > 0) {
+    payload.source = values.value.source;
+  }
+  return payload;
+});
+
 function nextStep() {
   if (stepIndex.value === 0) {
     if (!scope.value.hotel_id) { notify.warn('Chọn khách sạn'); return; }
     if (scope.value.room_ids.length === 0) { notify.warn('Chọn ít nhất 1 phòng'); return; }
     if (!scope.value.date_from || !scope.value.date_to) { notify.warn('Chọn ngày'); return; }
     if (cellCount.value === 0) { notify.warn('Không có ngày nào trong phạm vi'); return; }
+  } else if (stepIndex.value === 1) {
+    const f = applyFields.value;
+    if (!f.price && !f.extra_adult_price && !f.stock && !f.is_active) {
+      notify.warn('Chọn ít nhất 1 trường cần cập nhật');
+      return;
+    }
+    if (f.price && (values.value.price === null || values.value.price < 0)) {
+      notify.warn('Vui lòng nhập giá phòng hợp lệ');
+      return;
+    }
+    if (f.extra_adult_price && (values.value.extra_adult_price === null || values.value.extra_adult_price < 0)) {
+      notify.warn('Vui lòng nhập phụ thu người lớn hợp lệ');
+      return;
+    }
+    if (f.stock && (values.value.stock === null || values.value.stock < 0)) {
+      notify.warn('Vui lòng nhập tồn phòng hợp lệ');
+      return;
+    }
   }
   stepIndex.value++;
 }
@@ -116,6 +161,10 @@ onMounted(async () => {
 });
 
 async function submit() {
+  if (Object.keys(bulkValuesPayload.value).length === 0) {
+    notify.warn('Chọn ít nhất 1 trường cần cập nhật');
+    return;
+  }
   submitting.value = true;
   try {
     const resp = await roomPricesApi.bulk(
@@ -125,7 +174,7 @@ async function submit() {
         date_to: fmtDate(scope.value.date_to),
         weekdays: scope.value.weekdays.length > 0 ? scope.value.weekdays : null,
       },
-      values.value
+      bulkValuesPayload.value
     );
     notify.success(
       'Đã cập nhật',
@@ -205,18 +254,38 @@ async function submit() {
         <!-- Step 1: Values -->
         <div v-else-if="stepIndex === 1" class="step-content">
           <h3>Giá trị áp dụng</h3>
+          <p class="hint">Bật các trường muốn ghi đè; các trường tắt sẽ giữ nguyên giá trị hiện có.</p>
           <div class="grid-2">
             <div class="field">
-              <label>Giá phòng (VND)</label>
-              <InputNumber v-model="values.price" :min="0" />
+              <div class="field-toggle">
+                <label>Áp dụng giá phòng (VND)</label>
+                <ToggleSwitch v-model="applyFields.price" />
+              </div>
+              <InputNumber v-model="values.price" :min="0" :disabled="!applyFields.price" placeholder="Không đổi" />
             </div>
             <div class="field">
-              <label>Phụ thu người lớn (VND)</label>
-              <InputNumber v-model="values.extra_adult_price" :min="0" />
+              <div class="field-toggle">
+                <label>Áp dụng phụ thu người lớn (VND)</label>
+                <ToggleSwitch v-model="applyFields.extra_adult_price" />
+              </div>
+              <InputNumber v-model="values.extra_adult_price" :min="0" :disabled="!applyFields.extra_adult_price" placeholder="Không đổi" />
             </div>
             <div class="field">
-              <label>Tồn phòng</label>
-              <InputNumber v-model="values.stock" :min="0" show-buttons />
+              <div class="field-toggle">
+                <label>Áp dụng tồn phòng</label>
+                <ToggleSwitch v-model="applyFields.stock" />
+              </div>
+              <InputNumber v-model="values.stock" :min="0" show-buttons :disabled="!applyFields.stock" placeholder="Không đổi" />
+            </div>
+            <div class="field">
+              <div class="field-toggle">
+                <label>Áp dụng trạng thái mở bán</label>
+                <ToggleSwitch v-model="applyFields.is_active" />
+              </div>
+              <div class="status-toggle-row">
+                <ToggleSwitch v-model="values.is_active" :disabled="!applyFields.is_active" />
+                <span>{{ values.is_active ? 'Đang mở bán' : 'Tạm ngưng' }}</span>
+              </div>
             </div>
             <div class="field">
               <label>Nguồn</label>
@@ -226,10 +295,6 @@ async function submit() {
                 option-label="label"
                 option-value="value"
               />
-            </div>
-            <div class="field">
-              <label>Đang mở bán</label>
-              <ToggleSwitch v-model="values.is_active" />
             </div>
           </div>
         </div>
@@ -256,11 +321,11 @@ async function submit() {
                 <strong>{{ cellCount }}</strong>
               </div>
               <hr />
-              <div class="confirm-kv"><span>Giá phòng:</span> <strong>{{ formatVND(values.price) }}</strong></div>
-              <div class="confirm-kv"><span>Phụ thu người lớn:</span> <strong>{{ formatVND(values.extra_adult_price) }}</strong></div>
-              <div class="confirm-kv"><span>Tồn phòng:</span> <strong>{{ values.stock }}</strong></div>
+              <div v-if="applyFields.price" class="confirm-kv"><span>Giá phòng:</span> <strong>{{ formatVND(values.price) }}</strong></div>
+              <div v-if="applyFields.extra_adult_price" class="confirm-kv"><span>Phụ thu người lớn:</span> <strong>{{ formatVND(values.extra_adult_price) }}</strong></div>
+              <div v-if="applyFields.stock" class="confirm-kv"><span>Tồn phòng:</span> <strong>{{ values.stock }}</strong></div>
+              <div v-if="applyFields.is_active" class="confirm-kv"><span>Trạng thái:</span> {{ values.is_active ? 'Mở bán' : 'Tạm ngưng' }}</div>
               <div class="confirm-kv"><span>Nguồn:</span> {{ values.source }}</div>
-              <div class="confirm-kv"><span>Trạng thái:</span> {{ values.is_active ? 'Mở bán' : 'Tạm ngưng' }}</div>
             </template>
           </Card>
         </div>
@@ -298,6 +363,9 @@ async function submit() {
 .grid-span-2 { grid-column: span 2; }
 .field { display: flex; flex-direction: column; gap: 0.35rem; }
 .field label { font-size: 0.85rem; font-weight: 500; }
+.field-toggle { display: flex; align-items: center; justify-content: space-between; gap: 0.5rem; }
+.status-toggle-row { display: flex; align-items: center; gap: 0.5rem; min-height: 38px; font-size: 0.85rem; color: var(--p-text-muted-color); }
+.hint { margin: -0.5rem 0 1rem; font-size: 0.82rem; color: var(--p-text-muted-color); }
 .preview-msg { margin-top: 1.25rem; }
 .confirm-kv { padding: 0.4rem 0; display: flex; justify-content: space-between; border-bottom: 1px dashed var(--p-surface-200); }
 .confirm-kv:last-child { border-bottom: 0; }

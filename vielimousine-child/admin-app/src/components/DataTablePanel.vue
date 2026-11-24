@@ -58,7 +58,7 @@ function onSort(e: { sortField?: unknown; sortOrder?: number | null }) {
     <div class="table-wrap">
       <DataTable
         :value="data"
-        :loading="false"
+        :loading="loading && data.length > 0"
         lazy
         removable-sort
         @sort="onSort"

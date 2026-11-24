@@ -178,7 +178,10 @@ async function loadSources() {
   sourcesLoading.value = true;
   try {
     const resp = await settingsApi.getOrderSources();
-    sources.value = (resp.data?.sources ?? []).map((s) => ({ ...s }));
+    sources.value = (resp.data?.sources ?? []).map((s) => ({
+      value: s.value,
+      label: decodeEntities(s.label),
+    }));
   } catch (e) {
     notify.apiError(e);
     sources.value = ORDER_SOURCES.map((s) => ({ ...s }));
