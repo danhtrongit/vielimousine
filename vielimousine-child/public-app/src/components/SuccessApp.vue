@@ -4,6 +4,11 @@ import { api } from '@/api/client';
 import type { OrderCheckoutResponse, OrderLookup, TransferInstructions } from '@/api/types';
 import { fbTrack } from '@/composables/useFbPixel';
 import { formatVND, formatDateVN } from '@/composables/useFormat';
+import {
+  canPayOrder,
+  resolveOrderSuccessState,
+  shouldPollOrder,
+} from '@/composables/orderSuccessState';
 
 const params = new URLSearchParams(window.location.search);
 const code = params.get('code') || '';
@@ -15,10 +20,16 @@ const copiedField = ref('');
 const error = ref('');
 const refreshError = ref('');
 const refreshing = ref(false);
-let pollTimer: ReturnType<typeof setInterval> | null = null;
+const pollingStopped = ref(false);
+let pollTimer: ReturnType<typeof setTimeout> | null = null;
 let pollCount = 0;
+let disposed = false;
 let lookupInFlight: Promise<OrderLookup | null> | null = null;
-const MAX_POLLS = 15;
+// Backoff: 15 polls × 8s (2 min) + 16 polls × 30s (8 min) = 31 polls (~10 min total)
+const MAX_POLLS = 31;
+function pollDelayMs(count: number): number {
+  return count < 15 ? 8000 : 30000;
+}
 
 // Meta Pixel: chỉ fire Purchase khi đơn ĐÃ thanh toán (paid), 1 lần/mã đơn.
 // (InitiateCheckout đã fire lúc bắt đầu thanh toán ở luồng đặt phòng.)
@@ -103,12 +114,20 @@ async function fetchOnce() {
 async function refresh() {
   refreshing.value = true;
   if (order.value) refreshError.value = '';
-  try { await fetchOnce(); } finally { refreshing.value = false; }
+  try {
+    await fetchOnce();
+    if (!disposed && order.value && shouldPollOrder(order.value)) {
+      restartPolling();
+    }
+  } finally {
+    refreshing.value = false;
+  }
 }
 
 const paying = ref(false);
 const payError = ref('');
 async function payNow() {
+  if (!order.value || !canPayOrder(order.value)) return;
   payError.value = '';
   paying.value = true;
   try {
@@ -118,6 +137,9 @@ async function payNow() {
       return;
     }
     transfer.value = res.transfer;
+    if (!disposed && order.value && shouldPollOrder(order.value)) {
+      restartPolling();
+    }
   } catch (e: any) {
     payError.value = e?.errors?.[0]?.message || 'Không lấy được thông tin chuyển khoản';
   } finally {
@@ -125,51 +147,21 @@ async function payNow() {
   }
 }
 
-const statusLabel = computed(() => ({
-  pending: 'Chờ xác nhận', confirmed: 'Đã xác nhận', paid: 'Đã thanh toán',
-  cancelled: 'Đã hủy', completed: 'Hoàn thành', no_show: 'Không đến',
-} as Record<string, string>)[order.value?.status || ''] || order.value?.status || '');
+const orderState = computed(() =>
+  order.value ? resolveOrderSuccessState(order.value, pollingStopped.value) : null,
+);
 
-const paymentLabel = computed(() => ({
-  pending: 'Chờ thanh toán', partial: 'Thanh toán 1 phần',
-  paid: 'Đã thanh toán', refunded: 'Đã hoàn tiền',
-} as Record<string, string>)[order.value?.payment_status || ''] || order.value?.payment_status || '');
+const statusLabel = computed(() => orderState.value?.statusLabel || '');
+const paymentLabel = computed(() => orderState.value?.paymentLabel || '');
 
 /** Tiêu đề + banner đi theo trạng thái THẬT của đơn — không mặc định "thành công". */
-const heading = computed(() => {
-  const o = order.value;
-  if (!o) return 'Thông tin đơn đặt phòng';
-  if (o.status === 'cancelled') return 'Đơn đã bị hủy';
-  if (o.payment_status === 'paid') return 'Đặt phòng thành công';
-  return 'Đã nhận đơn — chờ thanh toán';
-});
+const heading = computed(() => orderState.value?.heading || 'Thông tin đơn đặt phòng');
+const banner = computed(() => orderState.value?.banner || null);
+const remaining = computed(() => orderState.value?.remaining ?? 0);
 
-const banner = computed(() => {
-  if (!order.value) return null;
-  const ps = order.value.payment_status;
-  if (ps === 'paid') {
-    return {
-      cls: 'vh-success-banner-ok',
-      icon: 'pi-check-circle',
-      text: `Thanh toán thành công. Cảm ơn ${order.value.customer_name || 'Quý khách'}!`,
-    };
-  }
-  if (order.value.status === 'cancelled') {
-    return { cls: 'vh-success-banner-err', icon: 'pi-times-circle', text: 'Đơn đã bị hủy.' };
-  }
-  if (ps === 'pending' || ps === 'partial') {
-    return {
-      cls: 'vh-success-banner-warn',
-      icon: 'pi-clock',
-      text: 'Đơn đã được ghi nhận, đang chờ thanh toán. Trang này sẽ tự cập nhật khi có kết quả.',
-    };
-  }
-  return { cls: 'vh-success-banner-ok', icon: 'pi-check-circle', text: 'Đặt phòng thành công!' };
-});
-
-const remaining = computed(() => {
-  if (!order.value) return 0;
-  return Math.max(0, order.value.total - order.value.paid_amount);
+const customerEmail = computed(() => {
+  const email = order.value?.customer_email || order.value?.customer_email_masked;
+  return typeof email === 'string' ? email.trim() : '';
 });
 
 const pickupAddr = computed(() => order.value?.pickup?.address || '');
@@ -178,28 +170,68 @@ const vat = computed(() => {
   const v = order.value?.customer_vat;
   return v && (v.company_name || v.tax_code) ? v : null;
 });
-const paymentBlocked = (o: OrderLookup): boolean => ['cancelled', 'no_show', 'draft'].includes(o.status);
-const canPay = computed(() => !!order.value && !paymentBlocked(order.value) && order.value.payment_status !== 'paid');
-const isPendingOrder = (o: OrderLookup): boolean =>
-  !paymentBlocked(o) && (o.payment_status === 'pending' || o.payment_status === 'partial' || o.status === 'pending');
+const canPay = computed(() => orderState.value?.canPay ?? false);
+
+function stopPolling(markStopped = false): void {
+  if (pollTimer) {
+    clearTimeout(pollTimer);
+    pollTimer = null;
+  }
+  if (markStopped) {
+    pollingStopped.value = true;
+  }
+}
+
+function schedulePoll(): void {
+  if (pollTimer) {
+    clearTimeout(pollTimer);
+    pollTimer = null;
+  }
+  if (disposed || !order.value || !shouldPollOrder(order.value)) {
+    pollingStopped.value = false;
+    return;
+  }
+  if (pollCount >= MAX_POLLS) {
+    pollingStopped.value = true;
+    return;
+  }
+  pollingStopped.value = false;
+  const delay = pollDelayMs(pollCount);
+  pollTimer = setTimeout(async () => {
+    pollTimer = null;
+    if (disposed) return;
+    pollCount++;
+    const next = await fetchOnce();
+    if (disposed) return;
+    if (next && !shouldPollOrder(next)) {
+      stopPolling(false);
+      return;
+    }
+    if (pollCount >= MAX_POLLS) {
+      stopPolling(true);
+      return;
+    }
+    schedulePoll();
+  }, delay);
+}
+
+function restartPolling(): void {
+  pollCount = 0;
+  pollingStopped.value = false;
+  schedulePoll();
+}
 
 onMounted(async () => {
   await fetchOnce();
-  if (order.value && isPendingOrder(order.value)) {
-    pollTimer = setInterval(async () => {
-      pollCount++;
-      const next = await fetchOnce();
-      // A temporary lookup failure should not stop polling or hide the order.
-      if (pollCount >= MAX_POLLS) { if (pollTimer) clearInterval(pollTimer); return; }
-      if (!next) return;
-      if (!isPendingOrder(next)) {
-        if (pollTimer) clearInterval(pollTimer);
-      }
-    }, 8000);
+  if (!disposed && order.value && shouldPollOrder(order.value)) {
+    restartPolling();
   }
 });
 
-onBeforeUnmount(() => { if (pollTimer) clearInterval(pollTimer); });
+onBeforeUnmount(() => {
+  disposed = true;
+  stopPolling(false);
+});
 </script>
 
 <template>
@@ -207,7 +239,7 @@ onBeforeUnmount(() => { if (pollTimer) clearInterval(pollTimer); });
     <h1>{{ heading }}</h1>
 
     <div v-if="error" class="vh-error">{{ error }}</div>
-    <div v-if="error && !order" class="vh-success-actions">
+    <div v-if="error && !order && code && phone" class="vh-success-actions">
       <button type="button" class="vh-btn vh-btn-secondary" :disabled="refreshing" @click="refresh">
         <i :class="['pi', refreshing ? 'pi-spin pi-spinner' : 'pi-refresh']" aria-hidden="true" />
         {{ refreshing ? 'Đang kiểm tra…' : 'Thử lại' }}
@@ -235,7 +267,7 @@ onBeforeUnmount(() => { if (pollTimer) clearInterval(pollTimer); });
             <span class="vh-tag">{{ statusLabel }}</span>
             <span class="vh-tag" :class="{
               'vh-tag-ok': order.payment_status === 'paid',
-              'vh-tag-warn': order.payment_status === 'pending',
+              'vh-tag-warn': order.payment_status === 'pending' || order.payment_status === 'partial',
             }">{{ paymentLabel }}</span>
           </div>
         </div>
@@ -270,8 +302,8 @@ onBeforeUnmount(() => { if (pollTimer) clearInterval(pollTimer); });
           <div v-if="remaining > 0" class="vh-line-warn"><span>Còn lại</span><strong>{{ formatVND(remaining) }}</strong></div>
         </div>
 
-        <div v-if="transfer && remaining > 0 && !paymentBlocked(order)" class="vh-success-extra vh-bank-box" aria-live="polite">
-          <div><strong>Chuyển khoản ngân hàng</strong> <span class="vh-muted">— hệ thống sẽ tự cập nhật sau khi nhận được giao dịch</span></div>
+        <div v-if="transfer && canPay" class="vh-success-extra vh-bank-box" aria-live="polite">
+          <div><strong>Chuyển khoản ngân hàng</strong> <span class="vh-muted">{{ pollingStopped ? '— bấm "Kiểm tra trạng thái" để cập nhật sau khi chuyển khoản' : '— hệ thống sẽ tự cập nhật sau khi nhận được giao dịch' }}</span></div>
           <div v-if="transfer.qr_url" class="vh-bank-qr">
             <img :src="transfer.qr_url" alt="Mã QR chuyển khoản" loading="lazy" />
           </div>
@@ -285,11 +317,12 @@ onBeforeUnmount(() => { if (pollTimer) clearInterval(pollTimer); });
 
         <div v-if="payError" class="vh-error">{{ payError }}</div>
 
-        <p class="vh-muted">
-          Email xác nhận đã gửi đến
-          <strong v-if="order.customer_email">{{ order.customer_email }}</strong>
-          <span v-else>số điện thoại của bạn</span>.
+        <p v-if="customerEmail" class="vh-muted">
+          Email xác nhận đã gửi đến <strong>{{ customerEmail }}</strong>.
           Vui lòng kiểm tra hộp thư (cả Spam).
+        </p>
+        <p v-else class="vh-muted">
+          Thông tin xác nhận đơn đặt phòng đã được ghi nhận trên hệ thống. Vui lòng lưu lại mã đơn <strong>{{ order.code }}</strong> để tra cứu khi cần.
         </p>
 
         <div v-if="canPay" class="vh-success-actions">

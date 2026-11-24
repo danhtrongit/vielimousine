@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref, watch, onBeforeUnmount } from 'vue';
+import { computed, ref, watch, onBeforeUnmount, nextTick } from 'vue';
 import Button from 'primevue/button';
 import Dialog from 'primevue/dialog';
 import {
@@ -49,23 +49,70 @@ function goImg(i: number) {
 
 // Lightbox: bấm ảnh để phóng to toàn màn hình, điều hướng bằng nút hoặc phím ← → Esc.
 const lightboxOpen = ref(false);
+const zoomTriggerRef = ref<HTMLElement | null>(null);
+const lightboxEl = ref<HTMLElement | null>(null);
+const lightboxCloseBtn = ref<HTMLButtonElement | null>(null);
+let lastFocusedEl: HTMLElement | null = null;
+
 function openLightbox() {
-  if (images.value.length) lightboxOpen.value = true;
+  if (!images.value.length) return;
+  lastFocusedEl = (document.activeElement as HTMLElement | null) ?? zoomTriggerRef.value;
+  lightboxOpen.value = true;
 }
 function closeLightbox() {
   lightboxOpen.value = false;
 }
 function onLightboxKey(e: KeyboardEvent) {
   if (!lightboxOpen.value) return;
-  if (e.key === 'Escape') closeLightbox();
-  else if (e.key === 'ArrowLeft') goImg(activeIdx.value - 1);
-  else if (e.key === 'ArrowRight') goImg(activeIdx.value + 1);
+  if (e.key === 'Escape') {
+    e.preventDefault();
+    closeLightbox();
+  } else if (e.key === 'ArrowLeft') {
+    e.preventDefault();
+    goImg(activeIdx.value - 1);
+  } else if (e.key === 'ArrowRight') {
+    e.preventDefault();
+    goImg(activeIdx.value + 1);
+  } else if (e.key === 'Tab' && lightboxEl.value) {
+    const focusables = Array.from(
+      lightboxEl.value.querySelectorAll<HTMLElement>(
+        'button:not([disabled]), [href], input:not([disabled]), [tabindex]:not([tabindex="-1"])',
+      ),
+    );
+    if (focusables.length === 0) {
+      e.preventDefault();
+      return;
+    }
+    const first = focusables[0];
+    const last = focusables[focusables.length - 1];
+    const active = document.activeElement as HTMLElement | null;
+    if (e.shiftKey) {
+      if (!active || !lightboxEl.value.contains(active) || active === first) {
+        e.preventDefault();
+        last.focus();
+      }
+    } else {
+      if (!active || !lightboxEl.value.contains(active) || active === last) {
+        e.preventDefault();
+        first.focus();
+      }
+    }
+  }
 }
-watch(lightboxOpen, (open) => {
-  // Khóa cuộn nền + bắt phím khi lightbox mở.
+watch(lightboxOpen, async (open) => {
+  // Khóa cuộn nền + bắt phím + quản lý focus khi lightbox mở/đóng.
   document.body.style.overflow = open ? 'hidden' : '';
-  if (open) window.addEventListener('keydown', onLightboxKey);
-  else window.removeEventListener('keydown', onLightboxKey);
+  if (open) {
+    window.addEventListener('keydown', onLightboxKey);
+    await nextTick();
+    lightboxCloseBtn.value?.focus();
+  } else {
+    window.removeEventListener('keydown', onLightboxKey);
+    const restoreTarget = lastFocusedEl ?? zoomTriggerRef.value;
+    lastFocusedEl = null;
+    await nextTick();
+    restoreTarget?.focus?.();
+  }
 });
 onBeforeUnmount(() => {
   window.removeEventListener('keydown', onLightboxKey);
@@ -86,7 +133,7 @@ function buildOption(type: BookingType): OptionState {
   const e = getError(props.room.id, type);
   const loading = isLoading(props.room.id, type);
   if (loading && !q) return { loading: true, state: 'loading', total: '', contact: false };
-  if (e) return { loading: false, error: e, state: 'error', total: '', contact: false, hint: e };
+  if (e) return { loading: false, error: e, state: 'error', total: 'Không tính được giá — thử lại', contact: false, hint: e };
   if (!q) return { loading: false, state: 'idle', total: formatVND(props.room.base_price) + '/đêm', contact: false };
   // Hết quỹ phòng / chưa cài giá cho ngày đã chọn → liên hệ báo giá
   if (q.unavailable_date) return { loading: false, state: 'unavailable', total: 'Liên hệ báo giá', contact: true, hint: 'Chưa có quỹ phòng — vui lòng liên hệ báo giá' };
@@ -130,6 +177,7 @@ function pick(type: BookingType) {
     <div class="vh-room-media">
       <template v-if="images.length">
         <div
+          ref="zoomTriggerRef"
           class="vh-room-thumb vh-room-thumb-zoom"
           role="button"
           tabindex="0"
@@ -137,6 +185,7 @@ function pick(type: BookingType) {
           :style="{ backgroundImage: `url('${images[activeIdx] ?? images[0]}')` }"
           @click="openLightbox()"
           @keydown.enter.prevent="openLightbox()"
+          @keydown.space.prevent="openLightbox()"
         ><span class="vh-room-zoom-hint"><i class="pi pi-search-plus" /></span></div>
         <template v-if="images.length > 1">
           <button
@@ -220,7 +269,6 @@ function pick(type: BookingType) {
       <div
         class="vh-opt"
         :class="{ 'vh-opt-picked': pickedType === 'room' }"
-        :aria-pressed="pickedType === 'room'"
       >
         <div class="vh-opt-head">
           <i class="pi pi-key" aria-hidden="true" />
@@ -233,10 +281,11 @@ function pick(type: BookingType) {
             aria-label="Đang tính giá phòng"
           ></span>
           <template v-else>
-            <span :class="['vh-price-amount', roomOpt.contact && 'vh-price-contact']">
+            <span :class="['vh-price-amount', roomOpt.contact && 'vh-price-contact', roomOpt.state === 'error' && 'vh-price-na']">
               {{ roomOpt.total }}
             </span>
-            <small v-if="roomOpt.hint && roomOpt.state === 'quote'" class="vh-price-hint">{{ roomOpt.hint }}</small>
+            <small v-if="roomOpt.hint && (roomOpt.state === 'quote' || roomOpt.state === 'unavailable')" class="vh-price-hint">{{ roomOpt.hint }}</small>
+            <small v-else-if="roomOpt.hint && roomOpt.state === 'error'" class="vh-price-hint vh-msg-err">{{ roomOpt.hint }}</small>
             <small v-else-if="roomOpt.state === 'idle'" class="vh-price-hint">1 đêm</small>
           </template>
         </div>
@@ -245,7 +294,8 @@ function pick(type: BookingType) {
           :icon="pickedType === 'room' ? 'pi pi-check' : (roomOpt.contact ? 'pi pi-phone' : (priceChecked ? 'pi pi-arrow-right' : 'pi pi-lock'))"
           :icon-pos="pickedType === 'room' ? 'left' : 'right'"
           :severity="pickedType === 'room' ? 'success' : (roomOpt.contact ? 'secondary' : undefined)"
-          :disabled="!priceChecked || roomOpt.loading"
+          :disabled="!priceChecked || roomOpt.loading || roomOpt.state === 'error'"
+          :aria-pressed="pickedType === 'room'"
           :aria-label="pickedType === 'room' ? `Đã chọn phòng ${room.name}` : (roomOpt.contact ? `Liên hệ báo giá phòng ${room.name}` : `Chọn phòng ${room.name}`)"
           size="small"
           fluid
@@ -256,7 +306,6 @@ function pick(type: BookingType) {
       <div
         class="vh-opt vh-opt-combo"
         :class="{ 'vh-opt-picked': pickedType === 'combo' }"
-        :aria-pressed="pickedType === 'combo'"
       >
         <div class="vh-opt-head">
           <i class="pi pi-car" aria-hidden="true" />
@@ -269,10 +318,11 @@ function pick(type: BookingType) {
             aria-label="Đang tính giá combo"
           ></span>
           <template v-else>
-            <span :class="['vh-price-amount', comboOpt.contact && 'vh-price-contact']">
+            <span :class="['vh-price-amount', comboOpt.contact && 'vh-price-contact', comboOpt.state === 'error' && 'vh-price-na']">
               {{ comboOpt.total }}
             </span>
-            <small v-if="comboOpt.hint && comboOpt.state === 'quote'" class="vh-price-hint">{{ comboOpt.hint }}</small>
+            <small v-if="comboOpt.hint && (comboOpt.state === 'quote' || comboOpt.state === 'unavailable')" class="vh-price-hint">{{ comboOpt.hint }}</small>
+            <small v-else-if="comboOpt.hint && comboOpt.state === 'error'" class="vh-price-hint vh-msg-err">{{ comboOpt.hint }}</small>
             <small v-else-if="comboOpt.state === 'idle'" class="vh-price-hint">1 đêm</small>
           </template>
         </div>
@@ -281,7 +331,8 @@ function pick(type: BookingType) {
           :icon="pickedType === 'combo' ? 'pi pi-check' : (comboOpt.contact ? 'pi pi-phone' : (priceChecked ? 'pi pi-arrow-right' : 'pi pi-lock'))"
           :icon-pos="pickedType === 'combo' ? 'left' : 'right'"
           :severity="pickedType === 'combo' ? 'success' : (comboOpt.contact ? 'secondary' : 'warn')"
-          :disabled="!priceChecked || comboOpt.loading"
+          :disabled="!priceChecked || comboOpt.loading || comboOpt.state === 'error'"
+          :aria-pressed="pickedType === 'combo'"
           :aria-label="pickedType === 'combo' ? `Đã chọn combo cho ${room.name}` : (comboOpt.contact ? `Liên hệ báo giá combo ${room.name}` : `Chọn combo cho ${room.name}`)"
           size="small"
           fluid
@@ -292,8 +343,22 @@ function pick(type: BookingType) {
   </article>
 
   <Teleport to="body">
-    <div v-if="lightboxOpen" class="vh-lightbox" role="dialog" aria-modal="true" @click.self="closeLightbox()">
-      <button type="button" class="vh-lightbox-close" aria-label="Đóng" @click="closeLightbox()">
+    <div
+      v-if="lightboxOpen"
+      ref="lightboxEl"
+      class="vh-lightbox"
+      role="dialog"
+      aria-modal="true"
+      :aria-label="`Ảnh phòng ${room.name}`"
+      @click.self="closeLightbox()"
+    >
+      <button
+        ref="lightboxCloseBtn"
+        type="button"
+        class="vh-lightbox-close"
+        aria-label="Đóng"
+        @click="closeLightbox()"
+      >
         <i class="pi pi-times" />
       </button>
       <button

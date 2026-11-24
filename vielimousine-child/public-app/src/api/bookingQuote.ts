@@ -2,6 +2,7 @@ import { api } from '@/api/client';
 
 export type BookingQuoteEffectiveStatus = 'draft' | 'published' | 'revoked' | 'expired';
 export type BookingQuotePaymentStatus = 'unpaid' | 'deposit_paid' | 'paid' | 'review_required';
+export type BookingQuotePurpose = 'deposit' | 'balance';
 
 export interface BookingQuoteLine {
   label: string;
@@ -73,6 +74,8 @@ export interface PublicBookingQuote {
   remaining_amount: number;
   due_amount: number;
   can_checkout: boolean;
+  next_purpose?: BookingQuotePurpose | null;
+  converted_order_code?: string | null;
   expires_at: string | null;
   public_url: string;
 }
@@ -91,7 +94,7 @@ export interface BookingQuoteTransfer {
 export interface BookingQuoteCheckout {
   transfer: BookingQuoteTransfer;
   amount: number;
-  purpose: 'deposit' | 'balance';
+  purpose: BookingQuotePurpose;
 }
 
 function quotePath(publicId: string, suffix = ''): string {

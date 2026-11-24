@@ -128,7 +128,7 @@ html, body { margin: 0; min-height: 100%; background: #f4f8fc; }
 .bq-check-status { width: 100%; margin-top: 8px; font-size: .85rem; }
 .bq-safe-note { margin: 15px 0 0; color: var(--bq-muted); font-size: .72rem; text-align: center; }
 .bq-safe-note i { color: var(--bq-success); }
-.bq-alert { margin: 10px 0; padding: 10px 12px; color: #006b35; border-radius: 9px; background: #eefaf3; font-size: .82rem; }
+.bq-alert { margin: 10px 0; padding: 10px 12px; color: #b42318; border: 1px solid #fecdca; border-radius: 9px; background: #fef3f2; font-size: .82rem; }
 .bq-company-card { display: grid; gap: 4px; color: var(--bq-muted); font-size: .78rem; }
 .bq-company-card strong { color: var(--bq-ink); font-size: .9rem; }
 .bq-company-card a { color: var(--bq-muted); }

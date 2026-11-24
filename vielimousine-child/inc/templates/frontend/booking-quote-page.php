@@ -32,7 +32,7 @@ if (!defined('ABSPATH')) {
         <noscript>Vui lòng bật JavaScript để xem báo giá và kiểm tra thanh toán.</noscript>
     </div>
     <script nonce="<?php echo esc_attr($cspNonce); ?>">window.VieRest=<?php echo wp_json_encode($boot, JSON_HEX_TAG | JSON_HEX_AMP | JSON_HEX_APOS | JSON_HEX_QUOT); ?>;</script>
-    <script type="module" src="<?php echo esc_url($assets['entry']); ?>"></script>
+    <script type="module" nonce="<?php echo esc_attr($cspNonce); ?>" src="<?php echo esc_url($assets['entry']); ?>"></script>
     <?php endif; ?>
 </body>
 </html>

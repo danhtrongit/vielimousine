@@ -12,6 +12,7 @@ final class ShortcodeRegistry
         add_shortcode('vie_checkout',      [self::class, 'checkout']);
         add_shortcode('vie_order_success', [self::class, 'success']);
         add_filter('the_title', [self::class, 'neutralSuccessTitle'], 10, 2);
+        add_filter('document_title_parts', [self::class, 'neutralSuccessDocumentTitle']);
     }
 
     /**
@@ -30,6 +31,24 @@ final class ShortcodeRegistry
             return $title;
         }
         return 'Thông tin đơn đặt phòng';
+    }
+
+    /**
+     * Filter `<title>` parts for the order status page so unpaid/failed orders do not show "Đặt phòng thành công".
+     *
+     * @param array<string, string> $parts
+     * @return array<string, string>
+     */
+    public static function neutralSuccessDocumentTitle(array $parts): array
+    {
+        if (is_admin() || !is_page()) {
+            return $parts;
+        }
+        $postId = (int) get_queried_object_id();
+        if ($postId > 0 && has_shortcode((string) get_post_field('post_content', $postId), 'vie_order_success')) {
+            $parts['title'] = 'Thông tin đơn đặt phòng';
+        }
+        return $parts;
     }
 
     public static function hotelSearch($atts): string

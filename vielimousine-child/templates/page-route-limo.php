@@ -23,6 +23,26 @@ if ( post_password_required() ) {
 	return;
 }
 
+$escHtml = static fn( string $value ): string => function_exists( 'esc_html' )
+	? esc_html( $value )
+	: htmlspecialchars( $value, ENT_QUOTES, 'UTF-8' );
+$escAttr = static fn( string $value ): string => function_exists( 'esc_attr' )
+	? esc_attr( $value )
+	: htmlspecialchars( $value, ENT_QUOTES, 'UTF-8' );
+$escUrl = static function ( string $value ): string {
+	if ( function_exists( 'esc_url' ) ) {
+		return esc_url( $value );
+	}
+	$trimmed = trim( $value );
+	if ( $trimmed === '' || preg_match( '/^\s*(javascript|data|vbscript):/i', $trimmed ) ) {
+		return '';
+	}
+	return htmlspecialchars( $trimmed, ENT_QUOTES, 'UTF-8' );
+};
+$ksesPost = static fn( string $value ): string => function_exists( 'wp_kses_post' )
+	? wp_kses_post( $value )
+	: htmlspecialchars( $value, ENT_QUOTES, 'UTF-8' );
+
 $ACF = \HD\Helper::getFields( get_the_ID() );
 $route_flexible_top = ! empty( $ACF['route_flexible_top'] ) ? (array) $ACF['route_flexible_top'] : false;
 $route_flexible_content = ! empty( $ACF['route_flexible_content'] ) ? (array) $ACF['route_flexible_content'] : false;
@@ -67,19 +87,24 @@ if ( $route_flexible_top ) {
 				if($list_reviews){
 					echo '<div class="sidebar-reviews section-padding">';
 					echo '<div class="wrapper">';
-						foreach($list_reviews as $val){ ?>
+						foreach($list_reviews as $val){
+							$review_link = !empty($val['link_reviews']) ? $escUrl((string) $val['link_reviews']) : '';
+							$review_name = !empty($val['name']) ? $escHtml((string) $val['name']) : '';
+							$review_job  = !empty($val['job']) ? $escHtml((string) $val['job']) : '';
+							$review_cmt  = !empty($val['cmt']) ? $ksesPost((string) $val['cmt']) : '';
+						?>
                 <div class="item">
                     <div class="top">
-                        <?php if($val['link_reviews']){
-										echo '<a href="'. $val['link_reviews'] .'" class="link" target="_blank">';
+                        <?php if($review_link !== ''){
+										echo '<a href="'. $review_link .'" class="link" target="_blank" rel="noopener noreferrer">';
 									} ?>
-                        <?php if($val['name']){
-										echo '<span class="name">'. $val['name'] .'</span>';
+                        <?php if($review_name !== ''){
+										echo '<span class="name">'. $review_name .'</span>';
 									} ?>
-                        <?php if($val['job']){
-										echo '<span class="job">'. $val['job'] .'</span>';
+                        <?php if($review_job !== ''){
+										echo '<span class="job">'. $review_job .'</span>';
 									} ?>
-                        <?php if($val['link_reviews']){ echo '</a>'; } ?>
+                        <?php if($review_link !== ''){ echo '</a>'; } ?>
                     </div>
                     <div class="rating">
                         <i class="fa-solid fa-star"></i>
@@ -88,8 +113,8 @@ if ( $route_flexible_top ) {
                         <i class="fa-solid fa-star"></i>
                         <i class="fa-solid fa-star"></i>
                     </div>
-                    <?php if($val['cmt']){
-									echo '<div class="cmt">'. $val['cmt'] .'</div>';
+                    <?php if($review_cmt !== ''){
+									echo '<div class="cmt">'. $review_cmt .'</div>';
 								} ?>
                 </div>
                 <?php }
@@ -111,10 +136,18 @@ if ( $route_flexible_top ) {
                         <ul class="wrapper">
                             <?php foreach($lists_banner_promotion as $val){
 									echo '<li class="item">';
-									$link = $val['link'] ?? 'javascript:void(0)';
-									echo '<a href="'. $link .'" class="block" target="_blank">';
-									echo '<img src="'. $val['banner'] .'">';
-									echo '</a>';
+									$raw_link = $val['link'] ?? '';
+									$link = $raw_link !== '' ? $escUrl((string) $raw_link) : '';
+									$banner_img = $escUrl((string) ($val['banner'] ?? ''));
+									if ($link !== '') {
+										echo '<a href="'. $link .'" class="block" target="_blank" rel="noopener noreferrer">';
+										echo '<img src="'. $banner_img .'">';
+										echo '</a>';
+									} else {
+										echo '<span class="block">';
+										echo '<img src="'. $banner_img .'">';
+										echo '</span>';
+									}
 									echo '</li>';
 								} ?>
                         </ul>
@@ -135,18 +168,18 @@ if ( $route_flexible_top ) {
         <div class="container">
             <?php if($title_faq){
 						echo '<div class="heading-group text-center">';
-						echo '<h2 class="heading-title">'. $title_faq .'</h2>';
-						echo '<img src="'. get_template_directory_uri() . '/resources/img/line-title-vie.png' .'">';
+						echo '<h2 class="heading-title">'. $escHtml((string) $title_faq) .'</h2>';
+						echo '<img src="'. $escUrl(get_template_directory_uri() . '/resources/img/line-title-vie.png') .'">';
 						echo '</div>';
 					} ?>
             <ul class="lists-faq">
                 <?php foreach($lists_faq as $val){ ?>
                 <li class="toggle-item">
                     <div class="tab-title">
-                        <p class="title"><?php echo $val['question']; ?></p>
+                        <button type="button" class="title" aria-expanded="false" style="background:transparent;border:0;padding:0;font:inherit;color:inherit;text-align:inherit;width:100%;cursor:pointer;"><?php echo $escHtml((string) ($val['question'] ?? '')); ?></button>
                     </div>
                     <div class="tab-content">
-                        <div class="content"><?php echo $val['answer']; ?></div>
+                        <div class="content"><?php echo $ksesPost((string) ($val['answer'] ?? '')); ?></div>
                     </div>
                 </li>
                 <?php } ?>
@@ -162,8 +195,8 @@ if ( $route_flexible_top ) {
 		if($banner_route){
 			echo '<div class="banner-general-route section-padding">';
 			echo '<div class="container">';
-			echo '<a href="'. esc_url($link_general_banner) .'" class="block">';
-			echo '<img src="'. $banner_route .'">';
+			echo '<a href="'. $escUrl((string) $link_general_banner) .'" class="block">';
+			echo '<img src="'. $escUrl((string) $banner_route) .'">';
 			echo '</a>';
 			echo '</div>';
 			echo '</div>';
@@ -177,21 +210,22 @@ if ( $route_flexible_top ) {
 			echo '<div class="section-route-experience section-padding">';
 			echo '<div class="container">';
 			if($title_exp){
-				echo '<h2 class="heading-title text-center">'. $title_exp .'</h2>';
+				echo '<h2 class="heading-title text-center">'. $escHtml((string) $title_exp) .'</h2>';
 			}
 			echo '<ul class="wrapper">';
 			foreach($list_exp as $val){
 				echo '<li class="item flex">';
 				echo '<div class="cover">';
 				echo '<span class="scale res ar-1-1">';
-				echo '<img src="'. $val['img'] .'">';
+				echo '<img src="'. $escUrl((string) ($val['img'] ?? '')) .'">';
 				echo '</span>';
 				echo '</div>';
 				echo '<div class="content text-center flex align-center">';
-				echo '<h3 class="title">'. $val['title'] .'</h3>';
-				echo '<div class="desc">'. $val['content'] .'</div>';
-				if($val['btn_link']){
-					echo '<a href="'. $val['btn_link'] .'" class="btn-main">Tìm hiểu thêm</a>';
+				echo '<h3 class="title">'. $escHtml((string) ($val['title'] ?? '')) .'</h3>';
+				echo '<div class="desc">'. $ksesPost((string) ($val['content'] ?? '')) .'</div>';
+				$exp_btn_link = !empty($val['btn_link']) ? $escUrl((string) $val['btn_link']) : '';
+				if($exp_btn_link !== ''){
+					echo '<a href="'. $exp_btn_link .'" class="btn-main">Tìm hiểu thêm</a>';
 				}
 				echo '</div>';
 				echo '</li>';
@@ -209,7 +243,7 @@ if ( $route_flexible_top ) {
 			echo '<div class="section-route-experience route-tips section-padding">';
 			echo '<div class="container">';
 			if($title_tips){
-				echo '<h2 class="heading-title text-center">'. $title_tips .'</h2>';
+				echo '<h2 class="heading-title text-center">'. $escHtml((string) $title_tips) .'</h2>';
 			}
 			echo '<ul class="wrapper">';
 			$i = 0;
@@ -219,25 +253,26 @@ if ( $route_flexible_top ) {
         <div class="cover relative">
             <?php if (!empty($val['gallery'])): ?>
             <span class="block scale res ar-1-1 bg-icon">
-                <img src="<?php echo $val['img']; ?>" alt="img">
+                <img src="<?php echo $escUrl((string) ($val['img'] ?? '')); ?>" alt="img">
             </span>
             <?php foreach ($val['gallery'] as $index => $gallery): ?>
+            <?php $safe_gallery = $escUrl((string) $gallery); ?>
             <?php if ($index === 0): ?>
-            <a href="<?php echo $gallery; ?>" class="block relative thumb-first"
-                data-fancybox="gallery-<?php echo $i; ?>">
+            <a href="<?php echo $safe_gallery; ?>" class="block relative thumb-first"
+                data-fancybox="gallery-<?php echo (int) $i; ?>">
                 <span class="scale res ar-1-1">
-                    <img src="<?php echo $gallery; ?>" alt="">
+                    <img src="<?php echo $safe_gallery; ?>" alt="">
                 </span>
             </a>
             <?php else: ?>
-            <a href="<?php echo $gallery; ?>" data-fancybox="gallery-<?php echo $i; ?>" style="display:none;">
-                <img src="<?php echo $gallery; ?>" alt="">
+            <a href="<?php echo $safe_gallery; ?>" data-fancybox="gallery-<?php echo (int) $i; ?>" style="display:none;">
+                <img src="<?php echo $safe_gallery; ?>" alt="">
             </a>
             <?php endif; ?>
             <?php endforeach; ?>
             <?php else: ?>
             <span class="scale res ar-1-1">
-                <img src="<?php echo $val['img']; ?>" alt="img">
+                <img src="<?php echo $escUrl((string) ($val['img'] ?? '')); ?>" alt="img">
             </span>
             <?php endif; ?>
         </div>
@@ -245,14 +280,14 @@ if ( $route_flexible_top ) {
 
         <!-- <div class="cover">
 						<span class="scale res ar-1-1">
-							<img src="<?php echo $val['img']; ?>">
+							<img src="<?php echo $escUrl((string) ($val['img'] ?? '')); ?>">
 						</span>
 
-						<?php if($val['gallery']){
+						<?php if(!empty($val['gallery'])){
 							echo '<div class="cover-gallery">';
 							foreach($val['gallery'] as $gallery){ ?>
-								<a href="<?php echo $gallery ?>" data-fancybox="gallery-<?php echo $i; ?>">
-									<img src="<?php echo $gallery; ?>" alt="">
+								<a href="<?php echo $escUrl((string) $gallery); ?>" data-fancybox="gallery-<?php echo (int) $i; ?>">
+									<img src="<?php echo $escUrl((string) $gallery); ?>" alt="">
 								</a>
 							<?php } ?>
 							</div>
@@ -260,10 +295,10 @@ if ( $route_flexible_top ) {
 					</div> -->
         <div class="content text-center flex align-center">
             <h3 class="title">
-                <?php $tip_link = $val['link'] ?? ''; ?>
-                <?php if($tip_link){ echo '<a href="'. esc_url( $tip_link ) .'">'; } ?>
-                <?php echo $val['title'] ?>
-                <?php if($tip_link){ echo '</a>'; } ?>
+                <?php $tip_link = !empty($val['link']) ? $escUrl((string) $val['link']) : ''; ?>
+                <?php if($tip_link !== ''){ echo '<a href="'. $tip_link .'">'; } ?>
+                <?php echo $escHtml((string) ($val['title'] ?? '')); ?>
+                <?php if($tip_link !== ''){ echo '</a>'; } ?>
             </h3>
         </div>
     </li>
@@ -283,12 +318,14 @@ if ( $route_flexible_top ) {
     <section class="section home-posts section-padding">
         <div class="container">
             <?php if($title_posts){
-				echo '<h2 class="heading-title text-center">'. $title_posts .'</h2>';
+				echo '<h2 class="heading-title text-center">'. $escHtml((string) $title_posts) .'</h2>';
 			} ?>
             <div class="home-posts__content">
                 <?php if ( $sl_posts ) : ?>
                 <div class="swiper-container">
                     <?php
+						$autoplay = get_field('autoplay');
+						$swiper_data = '';
 						$_data = [
 							'autoview'   => true,
 							'loop' => true,
@@ -301,12 +338,13 @@ if ( $route_flexible_top ) {
 							$swiper_data = json_encode( $_data, JSON_THROW_ON_ERROR | JSON_FORCE_OBJECT | JSON_UNESCAPED_UNICODE );
 						} catch ( \JsonException $e ) {}
 						if ( $swiper_data ) : ?>
-                    <div class="w-swiper swiper" data-options='<?= $swiper_data ?>'>
+                    <div class="w-swiper swiper" data-options='<?= $escAttr($swiper_data) ?>'>
                         <div class="swiper-wrapper">
                             <?php foreach ( $sl_posts as $post ) :
 										setup_postdata( $post );
 										$post_title     = get_the_title( $post->ID );
 										$post_title     = ! empty( $post_title ) ? $post_title : __( '(no title)', TEXT_DOMAIN );
+										$post_permalink = $escUrl( (string) get_permalink( $post->ID ) );
 										$post_thumbnail = get_the_post_thumbnail(
 											$post->ID,
 											'large',
@@ -317,17 +355,17 @@ if ( $route_flexible_top ) {
                                     <div class="cover">
                                         <span class="scale res ar-4-3">
                                             <?= $post_thumbnail ?>
-                                            <a class="link-cover" href="<?= get_permalink( $post->ID ) ?>"
+                                            <a class="link-cover" href="<?= $post_permalink ?>"
                                                 aria-label="<?= Helper::escAttr( $post_title ) ?>"></a>
                                         </span>
                                     </div>
                                     <div class="content">
                                         <h3 class="title">
-                                            <a href="<?= get_permalink( $post->ID ) ?>"
-                                                aria-label="<?= Helper::escAttr( $post_title ) ?>"><?= $post_title ?></a>
+                                            <a href="<?= $post_permalink ?>"
+                                                aria-label="<?= Helper::escAttr( $post_title ) ?>"><?= $escHtml((string) $post_title) ?></a>
                                         </h3>
                                         <?= Helper::loopExcerpt( $post ) ?>
-                                        <a href="<?= get_permalink( $post->ID ) ?>" class="btn-see-more">Đọc tiếp <i
+                                        <a href="<?= $post_permalink ?>" class="btn-see-more">Đọc tiếp <i
                                                 class="fa-regular fa-arrow-right-long"></i></a>
                                     </div>
                                 </div>
@@ -340,6 +378,7 @@ if ( $route_flexible_top ) {
                     <?php echo '</div>';
 			endif; ?>
                 </div>
+        </div>
     </section>
     <?php } ?>
 

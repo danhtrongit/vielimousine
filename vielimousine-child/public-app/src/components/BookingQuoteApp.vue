@@ -99,8 +99,8 @@ async function loadQuote(background = false): Promise<PublicBookingQuote | null>
   loadInFlight = (async () => {
     try {
       const data = await getPublicBookingQuote(props.publicId, loadController?.signal);
-      if (!data.can_checkout || data.due_amount !== transfer.value?.amount
-        || (quote.value && data.payment_status !== quote.value.payment_status)) transfer.value = null;
+      if (!data.can_checkout || data.due_amount <= 0 || data.due_amount !== transfer.value?.amount
+        || (quote.value && (data.payment_status !== quote.value.payment_status || data.next_purpose !== quote.value.next_purpose))) transfer.value = null;
       quote.value = data;
       imageFailed.value = false;
       error.value = '';
@@ -137,6 +137,7 @@ function shouldPoll(current: PublicBookingQuote | null): boolean {
   return !disposed
     && !!current
     && current.effective_status === 'published'
+    && (current.can_checkout || current.payment_status === 'review_required')
     && ['unpaid', 'deposit_paid', 'review_required'].includes(current.payment_status)
     && pollCount < MAX_POLLS;
 }
@@ -196,13 +197,13 @@ function initials(value: string | null | undefined): string {
 }
 
 async function payNow(): Promise<void> {
-  if (paying.value || !quote.value?.can_checkout) return;
+  if (paying.value || !isCheckoutAllowed.value || !quote.value) return;
   payError.value = '';
   paying.value = true;
   checkoutController = new AbortController();
   try {
     const expectedAmount = quote.value.due_amount;
-    const expectedPurpose = quote.value.payment_status === 'deposit_paid' ? 'balance' : 'deposit';
+    const expectedPurpose = nextPurpose.value;
     const result = await createBookingQuoteCheckout(props.publicId, checkoutController.signal);
     if (!Number.isSafeInteger(result.amount)
       || result.amount <= 0
@@ -225,7 +226,9 @@ async function payNow(): Promise<void> {
     if (cause instanceof DOMException && cause.name === 'AbortError') return;
     if (cause instanceof ApiError && cause.status === 409) {
       await loadQuote(true);
-      payError.value = 'Trạng thái báo giá vừa thay đổi. Vui lòng kiểm tra lại.';
+      payError.value = cause.errors[0]?.code === 'converted_order_settled' && cause.message
+        ? cause.message
+        : 'Trạng thái báo giá vừa thay đổi. Vui lòng kiểm tra lại.';
     } else if (cause instanceof ApiError && cause.status === 503) {
       payError.value = 'Dịch vụ tạo hướng dẫn chuyển khoản đang tạm thời gián đoạn. Vui lòng thử lại sau.';
     } else {
@@ -260,10 +263,15 @@ const roomItems = computed(() => quote.value?.items ?? []);
 const hasDetails = computed(() => !!(
   quote.value?.description || quote.value?.inclusions || quote.value?.exclusions || quote.value?.terms
 ));
-const canPay = computed(() => !!quote.value?.can_checkout && !paying.value);
+const convertedOrderCode = computed(() => String(quote.value?.converted_order_code || '').trim());
+const isCheckoutAllowed = computed(() => !!quote.value?.can_checkout && (quote.value?.due_amount ?? 0) > 0);
+const nextPurpose = computed<'deposit' | 'balance'>(() => (
+  quote.value?.next_purpose ?? ((quote.value?.paid_amount ?? 0) > 0 ? 'balance' : 'deposit')
+));
+const canPay = computed(() => isCheckoutAllowed.value && !paying.value);
 const payLabel = computed(() => {
   if (!quote.value) return 'Thanh toán';
-  return quote.value.payment_status === 'deposit_paid'
+  return nextPurpose.value === 'balance'
     ? `Thanh toán còn lại ${formatMoney(quote.value.due_amount)}`
     : `Đặt cọc ${formatMoney(quote.value.due_amount)}`;
 });
@@ -289,11 +297,14 @@ const statusNotice = computed(() => {
   if (current.payment_status === 'paid') {
     return 'Hệ thống đã ghi nhận đủ số tiền của báo giá. Nhân viên phụ trách sẽ xác nhận dịch vụ với bạn.';
   }
-  if (current.payment_status === 'deposit_paid') {
-    return 'Hệ thống đã nhận cọc. Đây chưa phải xác nhận giữ chỗ; nhân viên phụ trách sẽ liên hệ xác nhận dịch vụ.';
-  }
   if (current.payment_status === 'review_required') {
     return 'Khoản thanh toán đang được nhân viên đối soát. Vui lòng chưa thực hiện thêm giao dịch.';
+  }
+  if (convertedOrderCode.value && !isCheckoutAllowed.value && current.effective_status !== 'expired') {
+    return 'Đơn hàng liên kết đã hoàn tất nghĩa vụ thanh toán. Vui lòng liên hệ nhân viên phụ trách nếu cần hỗ trợ thêm.';
+  }
+  if (current.payment_status === 'deposit_paid') {
+    return 'Hệ thống đã nhận cọc. Đây chưa phải xác nhận giữ chỗ; nhân viên phụ trách sẽ liên hệ xác nhận dịch vụ.';
   }
   if (current.effective_status === 'expired') {
     return 'Báo giá đã hết hạn và không thể thanh toán. Vui lòng liên hệ nhân viên phụ trách để nhận báo giá mới.';
@@ -509,6 +520,10 @@ onBeforeUnmount(() => {
               <i :class="['pi', quote.payment_status === 'paid' ? 'pi-check-circle' : quote.payment_status === 'review_required' ? 'pi-exclamation-triangle' : 'pi-info-circle']" aria-hidden="true" />
               <span>{{ statusNotice }}</span>
             </div>
+            <div v-if="convertedOrderCode" class="bq-notice bq-notice-primary" role="status">
+              <i class="pi pi-check-circle" aria-hidden="true" />
+              <span>Báo giá đã chuyển thành đơn hàng {{ convertedOrderCode }}</span>
+            </div>
 
             <dl class="bq-money-summary">
               <div><dt>Tổng báo giá</dt><dd>{{ formatMoney(quote.total) }}</dd></div>
@@ -522,7 +537,7 @@ onBeforeUnmount(() => {
               <span><small>Hiệu lực báo giá</small><strong><time v-if="quote.expires_at" :datetime="quote.expires_at">{{ formatExpiry(quote.expires_at) }}</time><template v-else>Không giới hạn</template></strong></span>
             </div>
 
-            <section v-if="transfer && quote.can_checkout" id="bq-transfer" class="bq-transfer" aria-labelledby="bq-transfer-title" tabindex="-1">
+            <section v-if="transfer && isCheckoutAllowed" id="bq-transfer" class="bq-transfer" aria-labelledby="bq-transfer-title" tabindex="-1">
               <div class="bq-transfer-heading">
                 <span class="bq-section-icon" aria-hidden="true"><i class="pi pi-qrcode" /></span>
                 <div><span class="bq-eyebrow">Chuyển khoản ngân hàng</span><h3 id="bq-transfer-title">Quét mã để thanh toán</h3></div>
@@ -541,7 +556,7 @@ onBeforeUnmount(() => {
             <div v-if="refreshError" class="bq-alert" role="alert">{{ refreshError }}</div>
             <div v-if="payError" class="bq-alert" role="alert">{{ payError }}</div>
 
-            <button v-if="quote.can_checkout && !transfer" type="button" class="bq-btn bq-btn-primary bq-pay-desktop" :disabled="!canPay" :aria-busy="paying" @click="payNow">
+            <button v-if="isCheckoutAllowed && !transfer" type="button" class="bq-btn bq-btn-primary bq-pay-desktop" :disabled="!canPay" :aria-busy="paying" @click="payNow">
               <i :class="['pi', paying ? 'pi-spin pi-spinner' : 'pi-qrcode']" aria-hidden="true" />
               {{ paying ? 'Đang tạo mã QR…' : payLabel }}
             </button>
@@ -569,11 +584,11 @@ onBeforeUnmount(() => {
         </aside>
       </div>
 
-      <div v-if="quote.can_checkout && !transfer" class="bq-mobile-cta">
+      <div v-if="isCheckoutAllowed && !transfer" class="bq-mobile-cta">
         <div><span>Cần thanh toán</span><strong>{{ formatMoney(quote.due_amount) }}</strong></div>
         <button type="button" class="bq-btn bq-btn-primary" :disabled="!canPay" :aria-busy="paying" @click="payNow">
           <i :class="['pi', paying ? 'pi-spin pi-spinner' : 'pi-qrcode']" aria-hidden="true" />
-          {{ paying ? 'Đang tạo mã…' : quote.payment_status === 'deposit_paid' ? 'Thanh toán còn lại' : 'Đặt cọc' }}
+          {{ paying ? 'Đang tạo mã…' : nextPurpose === 'balance' ? 'Thanh toán còn lại' : 'Đặt cọc' }}
         </button>
       </div>
     </template>

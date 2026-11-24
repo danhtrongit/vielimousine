@@ -132,7 +132,7 @@
 .vh-bank-qr { display: flex; justify-content: center; padding: 0.75rem 0; }
 .vh-bank-qr img { display: block; width: min(100%, 240px); aspect-ratio: 1; object-fit: contain; padding: 0.55rem; background: #fff; border: 1px solid var(--vie-border); border-radius: var(--vie-radius); }
 .vh-bank-copy-row { display: flex; align-items: center; gap: 0.45rem; flex-wrap: wrap; }
-.vh-copy-btn { border: 1px solid var(--vie-border); border-radius: var(--vie-radius-sm); background: #fff; color: var(--vie-text-strong); padding: 0.2rem 0.55rem; cursor: pointer; font-size: 0.78rem; }
+.vh-copy-btn { display: inline-flex; align-items: center; justify-content: center; min-height: 36px; border: 1px solid var(--vie-border); border-radius: var(--vie-radius-sm); background: #fff; color: var(--vie-text-strong); padding: 0.35rem 0.75rem; cursor: pointer; font-size: 0.82rem; }
 .vh-btn { display: inline-flex; align-items: center; justify-content: center; min-height: 42px; padding: 0.65rem 1rem; border: 1px solid var(--vie-border); border-radius: var(--vie-radius-sm); background: #fff; cursor: pointer; font-weight: 600; }
 .vh-success-actions { display: flex; flex-wrap: wrap; gap: 0.6rem; margin-top: 1rem; }
 .vh-pay-option { display: flex; align-items: center; gap: 0.7rem; padding: 0.8rem 1rem; border: 1px solid var(--vie-primary); border-radius: var(--vie-radius-sm); background: var(--vie-primary-50); }

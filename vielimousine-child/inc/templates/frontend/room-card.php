@@ -8,6 +8,15 @@
  */
 
 $hotelId = (int) ($atts['hotel_id'] ?? 0);
+if ($hotelId <= 0 && function_exists('get_the_ID') && class_exists(\Vie\Container::class)) {
+    $postId = (int) get_the_ID();
+    if ($postId > 0) {
+        $hotel = \Vie\Container::get(\Vie\Repository\HotelRepository::class)->findByPostId($postId);
+        if ($hotel) {
+            $hotelId = (int) $hotel['id'];
+        }
+    }
+}
 
 global $wpdb;
 $rooms = $wpdb->get_results(

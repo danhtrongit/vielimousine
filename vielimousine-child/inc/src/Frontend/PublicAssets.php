@@ -46,8 +46,14 @@ final class PublicAssets
         }
 
         // Legacy vie-public.js — kept for [vie_hotel_search], [vie_checkout],
-        // [vie_order_success] shortcodes outside the Vue app (e.g. /dat-phong page).
+        // [vie_order_success] shortcodes outside the Vue app (e.g. /dat-phong page),
+        // and frontend.css for single-hotel overrides.
         // Font: inherit from parent theme (no Google Fonts enqueue).
+        $hasBookingAssets = is_singular('hotel') || self::hasBookingMount();
+        if (!$hasBookingAssets) {
+            return;
+        }
+
         wp_enqueue_style(
             'vie-public',
             VIE_CHILD_URL . '/inc/assets/css/frontend.css',
@@ -145,8 +151,19 @@ final class PublicAssets
         if (strpos($handle, 'vie-public-vue') !== 0) {
             return $tag;
         }
-        // Replace `<script src=...>` with type=module
-        return '<script type="module" src="' . esc_url($src) . '" id="' . esc_attr($handle) . '-js"></script>' . "\n";
+        // Only rewrite the external <script src=...> tag so inline before/after scripts are preserved.
+        return (string) preg_replace_callback(
+            '/<script\b[^>]*\bsrc=[^>]*>/i',
+            static function (array $m): string {
+                $openTag = $m[0];
+                if (preg_match('/\btype\s*=/i', $openTag)) {
+                    return (string) preg_replace('/\btype\s*=\s*(["\']).*?\1/i', 'type="module"', $openTag, 1);
+                }
+                return '<script type="module"' . substr($openTag, 7);
+            },
+            $tag,
+            1
+        );
     }
 
     /**
@@ -225,6 +242,24 @@ final class PublicAssets
         return null;
     }
 
+    private static function hasBookingMount(): bool
+    {
+        foreach ([
+            'data-vie-public-hotel',
+            'data-vie-public-success',
+            'data-vie-hotel',
+            'data-vie-checkout',
+            'data-vie-success',
+            'data-vie-search',
+            'data-vie-rooms',
+        ] as $attr) {
+            if (self::pageHasMount($attr)) {
+                return true;
+            }
+        }
+        return false;
+    }
+
     /**
      * Sniff the page content to see if a mount-point attribute is present.
      * Used to decide which Vue entry to load. We check `$post->post_content` first,
@@ -242,6 +277,10 @@ final class PublicAssets
         // lúc hiển thị, nhưng quyết định enqueue chạy trước nên phải dò shortcode trong content.
         $shortcodeMap = [
             'data-vie-public-success' => 'vie_order_success',
+            'data-vie-success'        => 'vie_order_success',
+            'data-vie-search'         => 'vie_hotel_search',
+            'data-vie-rooms'          => 'vie_hotel_rooms',
+            'data-vie-checkout'       => 'vie_checkout',
         ];
         return isset($shortcodeMap[$attr]) && has_shortcode($content, $shortcodeMap[$attr]);
     }

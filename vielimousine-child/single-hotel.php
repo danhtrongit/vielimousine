@@ -109,7 +109,7 @@ if ($hotelId > 0) {
                         <div class="entry-head-content">
                             <div class="vie-row flex flex-x">
                                 <div class="entry-head-info">
-                                    <p class="heading-title hotel_single-title"><?php the_title(); ?></p>
+                                    <h1 class="heading-title hotel_single-title"><?php the_title(); ?></h1>
                                     <?php
                                     $hotel_address = function_exists('get_field') ? get_field('hotel_address', $postId) : '';
                                     if ($hotel_address) : ?>
@@ -176,7 +176,7 @@ if ($hotelId > 0) {
                                             <?php foreach ($hotel_gallery as $tour_image) : ?>
                                                 <div class="img-dots">
                                                     <div class="img block relative">
-                                                        <?php echo wp_get_attachment_image($tour_image['id'], 'large'); ?>
+                                                        <?php echo wp_get_attachment_image($tour_image['id'], 'thumbnail'); ?>
                                                     </div>
                                                 </div>
                                             <?php endforeach; ?>
@@ -195,7 +195,7 @@ if ($hotelId > 0) {
                                         <h2 class="single-tour-title-content"><?php echo esc_html(get_field('hotel_combo_title')); ?></h2>
                                     <?php endif; ?>
                                     <div class="hotel_combo-content">
-                                        <?php echo get_field('hotel_combo'); ?>
+                                        <?php echo wp_kses_post(get_field('hotel_combo')); ?>
                                     </div>
                                 </div>
                             </div>
@@ -215,7 +215,7 @@ if ($hotelId > 0) {
                                     data-hotel-breakfast-type="<?php echo esc_attr($hotel['breakfast_type'] ?? 'buffet'); ?>"
                                 >
                                     <script type="application/json"><?php
-                                        echo wp_json_encode($roomsData, JSON_UNESCAPED_UNICODE);
+                                        echo wp_json_encode($roomsData, JSON_UNESCAPED_UNICODE | JSON_HEX_TAG);
                                     ?></script>
                                     <noscript>
                                         <p>Vui lòng bật JavaScript để đặt phòng trực tuyến. Liên hệ hotline để đặt qua điện thoại.</p>

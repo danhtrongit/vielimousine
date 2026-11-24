@@ -1,6 +1,6 @@
 import { reactive, computed, ref } from 'vue';
 import type { Quote } from '@/api/types';
-import { ymd } from './useFormat';
+import { ymd, parseYmd, addDays } from './useFormat';
 
 export type BookingType = 'room' | 'combo';
 
@@ -123,11 +123,25 @@ export function getError(roomId: number, type: BookingType): string | undefined 
   return quoteErrors.get(quoteKey(roomId, type));
 }
 
+// Tóm tắt lỗi khi toàn bộ request tính giá đều thất bại (ví dụ 422 ngày không hợp lệ, 429 rate-limit, lỗi mạng).
+export const quoteErrorSummary = computed<string | null>(() => {
+  if (quotes.size > 0 || quoteErrors.size === 0) return null;
+  const first = quoteErrors.values().next().value;
+  return first || 'Không tính được giá — thử lại';
+});
+
 export const nights = computed(() => {
   const a = new Date(search.checkin);
   const b = new Date(search.checkout);
   return Math.max(0, Math.round((b.getTime() - a.getTime()) / 86400000));
 });
+
+const YMD_RE = /^\d{4}-\d{2}-\d{2}$/;
+function isValidYmd(s: string | null): s is string {
+  if (!s || !YMD_RE.test(s)) return false;
+  const d = parseYmd(s);
+  return !isNaN(d.getTime()) && ymd(d) === s;
+}
 
 export function prefillFromQuery() {
   const sp = new URLSearchParams(window.location.search);
@@ -136,8 +150,20 @@ export function prefillFromQuery() {
   const a = sp.get('adults');
   const childAges = sp.get('child_ages');
   const rooms = sp.get('rooms');
-  if (ci) search.checkin = ci;
-  if (co) search.checkout = co;
+
+  const def = defaultDates();
+  if (ci !== null || co !== null) {
+    if (isValidYmd(ci) && ci >= def.checkin && co === null) {
+      search.checkin = ci;
+      search.checkout = ymd(addDays(parseYmd(ci), 1));
+    } else if (isValidYmd(ci) && isValidYmd(co) && ci >= def.checkin && co > ci) {
+      search.checkin = ci;
+      search.checkout = co;
+    } else {
+      search.checkin = def.checkin;
+      search.checkout = def.checkout;
+    }
+  }
   if (a) search.adults = parseInt(a, 10) || search.adults;
   if (childAges) {
     search.childAges = childAges.split(',').map((s) => parseInt(s.trim(), 10)).filter((n) => !isNaN(n));

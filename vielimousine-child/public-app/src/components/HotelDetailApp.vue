@@ -1,11 +1,11 @@
 <script setup lang="ts">
-import { onMounted, onBeforeUnmount, computed } from 'vue';
+import { onMounted, onBeforeUnmount, computed, nextTick } from 'vue';
 import SearchBar from './SearchBar.vue';
 import RoomCard from './RoomCard.vue';
 import InlineCheckout from './InlineCheckout.vue';
 import MobileCta from './MobileCta.vue';
 import { prefillFromQuery, setSelection, getQuote, priceChecked, handleBackToRooms } from '@/composables/useBookingState';
-import { registerRooms } from '@/composables/useQuotes';
+import { registerRooms, refreshQuotes, fetchQuoteForRoom } from '@/composables/useQuotes';
 
 interface RoomData {
   id: number;
@@ -62,24 +62,39 @@ function onPopState() {
   }
 }
 
-onMounted(() => {
+let disposed = false;
+
+onMounted(async () => {
   prefillFromQuery();
   registerRooms(props.rooms.map((r) => r.id));
   window.addEventListener('popstate', onPopState);
 
-  // Auto-pick room from query
+  // Auto-pick room from query after prefill watchers settle and quotes are fetched.
   const sp = new URLSearchParams(window.location.search);
   const rid = sp.get('room_id');
   if (rid) {
     const id = parseInt(rid, 10);
-    if (props.rooms.find((r) => r.id === id)) {
+    if (props.rooms.some((r) => r.id === id)) {
       const bt = sp.get('booking_type') === 'combo' ? 'combo' : 'room';
-      setTimeout(() => setSelection(id, bt), 700);
+      await nextTick();
+      await nextTick();
+      if (disposed) return;
+      await refreshQuotes();
+      if (disposed) return;
+      if (!getQuote(id, bt)) {
+        await fetchQuoteForRoom(id, bt);
+        if (disposed) return;
+      }
+      if (getQuote(id, bt)) {
+        priceChecked.value = true;
+        setSelection(id, bt);
+      }
     }
   }
 });
 
 onBeforeUnmount(() => {
+  disposed = true;
   window.removeEventListener('popstate', onPopState);
 });
 </script>

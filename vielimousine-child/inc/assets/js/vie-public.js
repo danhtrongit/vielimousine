@@ -117,14 +117,48 @@
     const couponInput = form.querySelector('[name=coupon_code]');
     const couponApplyBtn = root.querySelector('[data-coupon-apply]');
     const couponStatus = root.querySelector('[data-coupon-status]');
+    const comboFieldset = form.querySelector('[data-combo-fields]');
+    const pickupInput = form.querySelector('[name=pickup_address]');
+    const dropoffSelect = form.querySelector('[name=dropoff_address]');
+    const bookingTypeSelect = form.querySelector('[name=booking_type]');
 
     let currentQuote = null;
     let appliedCoupon = null;
+    let couponDiscount = 0;
 
     const q = readQuery();
     if (q.room_id) form.elements['room_id'] && (form.elements['room_id'].value = q.room_id);
     if (q.checkin) form.elements['checkin'] && (form.elements['checkin'].value = q.checkin);
     if (q.checkout) form.elements['checkout'] && (form.elements['checkout'].value = q.checkout);
+    if (q.adults) form.elements['adults'] && (form.elements['adults'].value = q.adults);
+    if (q.booking_type && bookingTypeSelect) {
+      bookingTypeSelect.value = q.booking_type === 'combo' ? 'combo' : 'room';
+    }
+
+    function syncComboFields() {
+      const isCombo = (bookingTypeSelect?.value || 'room') === 'combo';
+      if (comboFieldset) {
+        comboFieldset.style.display = isCombo ? '' : 'none';
+      }
+      if (pickupInput) {
+        pickupInput.disabled = !isCombo;
+        pickupInput.required = isCombo;
+      }
+      if (dropoffSelect) {
+        dropoffSelect.disabled = !isCombo;
+        dropoffSelect.required = isCombo;
+      }
+    }
+    syncComboFields();
+
+    function clearCoupon() {
+      appliedCoupon = null;
+      couponDiscount = 0;
+      if (couponStatus) {
+        couponStatus.textContent = '';
+        couponStatus.className = '';
+      }
+    }
 
     function buildItem() {
       const fd = new FormData(form);
@@ -156,17 +190,18 @@
       } catch (e) {
         currentQuote = null;
         if (summaryLines) {
-          summaryLines.innerHTML = '<p class="vie-public__error-inline">' + (e.errors?.[0]?.message || 'Không tính được giá') + '</p>';
+          summaryLines.innerHTML = '<p class="vie-public__error-inline">' + escapeHtml(e.errors?.[0]?.message || 'Không tính được giá') + '</p>';
         }
         if (summaryTotal) summaryTotal.textContent = '—';
       }
     }
 
     function renderSummary(quote) {
-      if (!summaryLines) return;
+      if (!summaryLines || !quote) return;
       const lines = [];
       const nights = quote.nights || 0;
       const numRooms = quote.num_rooms || 1;
+      const totalDiscount = (quote.discount || 0) + couponDiscount;
       if (quote.requires_quote) {
         lines.push('<p class="vie-public__muted">Số khách vượt sức chứa thông thường — vui lòng liên hệ để được báo giá.</p>');
       } else {
@@ -174,13 +209,14 @@
         if (quote.extra_adult_subtotal) lines.push(`<div class="vie-public__sum-row"><span>Phụ thu người lớn</span><span>${Vie.format.vnd(quote.extra_adult_subtotal)}</span></div>`);
         if (quote.child_surcharge_total) lines.push(`<div class="vie-public__sum-row"><span>Phụ thu trẻ em</span><span>${Vie.format.vnd(quote.child_surcharge_total)}</span></div>`);
         if (quote.ticket_subtotal) lines.push(`<div class="vie-public__sum-row"><span>Vé xe limousine</span><span>${Vie.format.vnd(quote.ticket_subtotal)}</span></div>`);
-        if (quote.discount) lines.push(`<div class="vie-public__sum-row vie-public__sum-row--discount"><span>Giảm giá</span><span>−${Vie.format.vnd(quote.discount)}</span></div>`);
+        if (totalDiscount) lines.push(`<div class="vie-public__sum-row vie-public__sum-row--discount"><span>Giảm giá</span><span>−${Vie.format.vnd(totalDiscount)}</span></div>`);
       }
       summaryLines.innerHTML = lines.join('') || '<p class="vie-public__muted">—</p>';
-      const displayTotal = quote.requires_quote ? 'Liên hệ' : Vie.format.vnd(quote.total || 0);
+      const netTotal = Math.max(0, (quote.total || 0) - couponDiscount);
+      const displayTotal = quote.requires_quote ? 'Liên hệ' : Vie.format.vnd(netTotal);
       if (summaryTotal) summaryTotal.textContent = displayTotal;
       if (summaryMessages) {
-        const msgs = quote.messages || [];
+        const msgs = (quote.messages || []).slice();
         if (quote.unavailable_date) msgs.push('Hết phòng đêm ' + quote.unavailable_date);
         summaryMessages.innerHTML = msgs.length
           ? '<ul class="vie-public__notes">' + msgs.map((m) => `<li>${escapeHtml(m)}</li>`).join('') + '</ul>'
@@ -191,8 +227,7 @@
     async function applyCoupon() {
       const code = (couponInput?.value || '').trim();
       if (!code) {
-        appliedCoupon = null;
-        if (couponStatus) couponStatus.textContent = '';
+        clearCoupon();
         return refreshQuote();
       }
       const item = buildItem();
@@ -217,6 +252,8 @@
         // → không đọc `valid` thì mã đã dùng vẫn hiện "Đã áp dụng: −0đ".
         if (!data.valid) {
           appliedCoupon = null;
+          couponDiscount = 0;
+          renderSummary(currentQuote);
           if (couponStatus) {
             couponStatus.textContent = (data.messages || []).join('. ') || 'Mã không hợp lệ';
             couponStatus.className = 'vie-public__coupon-status vie-public__coupon-status--err';
@@ -224,12 +261,16 @@
           return;
         }
         appliedCoupon = code;
+        couponDiscount = Number(data.discount || 0);
+        renderSummary(currentQuote);
         if (couponStatus) {
-          couponStatus.textContent = 'Đã áp dụng mã: −' + Vie.format.vnd(data.discount || 0);
+          couponStatus.textContent = 'Đã áp dụng mã: −' + Vie.format.vnd(couponDiscount);
           couponStatus.className = 'vie-public__coupon-status vie-public__coupon-status--ok';
         }
       } catch (e) {
         appliedCoupon = null;
+        couponDiscount = 0;
+        renderSummary(currentQuote);
         if (couponStatus) {
           couponStatus.textContent = e.errors?.[0]?.message || 'Mã không hợp lệ';
           couponStatus.className = 'vie-public__coupon-status vie-public__coupon-status--err';
@@ -259,6 +300,17 @@
         return;
       }
 
+      if (item.booking_type === 'combo') {
+        const pickupAddress = String(fd.get('pickup_address') || '').trim();
+        const dropoffAddress = String(fd.get('dropoff_address') || '').trim();
+        if (!pickupAddress || !dropoffAddress) {
+          showError(root, 'Đơn combo cần nhập điểm đón và chọn điểm trả.');
+          return;
+        }
+        body.pickup = { address: pickupAddress };
+        body.dropoff = { address: dropoffAddress };
+      }
+
       submitBtn.disabled = true;
       submitBtn.textContent = 'Đang xử lý...';
       try {
@@ -278,6 +330,8 @@
         // lần bấm sau không gửi lại mã đã chết.
         if (errs.some((er) => er.code === 'coupon_invalid')) {
           appliedCoupon = null;
+          couponDiscount = 0;
+          if (currentQuote) renderSummary(currentQuote);
           if (couponStatus) {
             couponStatus.textContent = errs
               .filter((er) => er.code === 'coupon_invalid')
@@ -293,15 +347,20 @@
       }
     }
 
-    const onChange = debounce(refreshQuote, 350);
+    const onChange = debounce(() => {
+      if (appliedCoupon) clearCoupon();
+      refreshQuote();
+    }, 350);
     form.addEventListener('input', (e) => {
       const target = e.target;
       if (!target.name) return;
+      if (target.name === 'booking_type') syncComboFields();
       if (['room_id','checkin','checkout','adults','child_ages','booking_type'].indexOf(target.name) >= 0) {
         onChange();
       }
     });
     form.addEventListener('change', (e) => {
+      if (e.target.name === 'booking_type') syncComboFields();
       if (e.target.name === 'booking_type' || e.target.name === 'room_id') onChange();
     });
     form.addEventListener('submit', submit);
@@ -327,13 +386,16 @@
     async function fetchOnce() {
       try {
         const data = await Vie.api.get('orders/lookup', { code, phone });
-        wrap.innerHTML = renderSuccessSummary(data, code, phone);
+        const state = resolveLegacySuccessState(data);
+        const h1 = root.querySelector('h1');
+        if (h1) h1.textContent = state.heading;
+        wrap.innerHTML = renderSuccessSummary(data, code, phone, state);
         hasLoadedOrder = true;
         return data;
       } catch (e) {
         // Keep a rendered order visible during transient polling/network failures.
         if (!hasLoadedOrder) {
-          wrap.innerHTML = '<p class="vie-public__error-inline">' + (e.errors?.[0]?.message || 'Không tìm thấy đơn') + '</p>';
+          wrap.innerHTML = '<p class="vie-public__error-inline">' + escapeHtml(e.errors?.[0]?.message || 'Không tìm thấy đơn') + '</p>';
         }
         return null;
       }
@@ -341,17 +403,23 @@
 
     let order = await fetchOnce();
     // Poll while pending (max 2 minutes, every 8s) so SePay webhook updates appear quickly.
-    const shouldPoll = (o) => o && !['cancelled', 'no_show', 'draft'].includes(String(o.status || ''))
-      && (o.payment_status === 'pending' || o.payment_status === 'partial' || o.status === 'pending');
+    const shouldPoll = (o) => !!(o && resolveLegacySuccessState(o).shouldPoll);
     if (shouldPoll(order)) {
       let pollCount = 0;
       const maxPolls = 15;
       const timer = setInterval(async () => {
         pollCount++;
         const next = await fetchOnce();
-        if (!next || pollCount >= maxPolls) { clearInterval(timer); return; }
-        if (!shouldPoll(next)) {
+        if (next && !shouldPoll(next)) {
           clearInterval(timer);
+          return;
+        }
+        if (pollCount >= maxPolls) {
+          clearInterval(timer);
+          const banner = wrap.querySelector('.vh-success-banner-warn');
+          if (banner) {
+            banner.textContent = '⏳ Vẫn đang chờ xác nhận thanh toán. Vui lòng bấm "Kiểm tra trạng thái" bên dưới.';
+          }
         }
       }, 8000);
     }
@@ -361,8 +429,22 @@
       const t = e.target;
       if (!(t instanceof HTMLElement)) return;
       if (t.matches('[data-vie-refresh]')) {
-        t.disabled = true; t.textContent = 'Đang tải…';
-        await fetchOnce();
+        t.disabled = true;
+        t.textContent = 'Đang tải…';
+        try {
+          const next = await fetchOnce();
+          if (!next && hasLoadedOrder) {
+            const banner = wrap.querySelector('.vh-success-banner');
+            if (banner) {
+              banner.textContent = 'Không thể cập nhật trạng thái lúc này. Vui lòng thử lại.';
+            }
+          }
+        } finally {
+          if (t.isConnected) {
+            t.disabled = false;
+            t.textContent = 'Kiểm tra trạng thái';
+          }
+        }
       }
       if (t.matches('[data-vie-copy]')) {
         const value = t.getAttribute('data-vie-copy') || '';
@@ -378,7 +460,7 @@
     });
   }
 
-  function renderSuccessSummary(order, code, phone) {
+  function resolveLegacySuccessState(order) {
     const status = String(order.status || '');
     const paymentStatus = String(order.payment_status || '');
     const statusLabel = {
@@ -388,6 +470,7 @@
       cancelled: 'Đã hủy',
       completed: 'Hoàn thành',
       no_show: 'Không đến',
+      draft: 'Nháp',
     }[status] || status;
     const paymentLabel = {
       pending: 'Chờ thanh toán',
@@ -396,10 +479,77 @@
       refunded: 'Đã hoàn tiền',
     }[paymentStatus] || paymentStatus;
 
-    const isPaid = paymentStatus === 'paid';
-    const isPending = paymentStatus === 'pending' || paymentStatus === 'partial';
-    const isCancelled = status === 'cancelled';
-    const paymentBlocked = isCancelled || status === 'no_show' || status === 'draft';
+    const paid = Number(order.paid_amount || 0);
+    const total = Number(order.total || 0);
+    const remaining = Math.max(0, total - paid);
+    const payableStatus = status === 'pending' || status === 'confirmed';
+    const paymentBlocked = !payableStatus || paymentStatus === 'paid' || paymentStatus === 'refunded';
+    const canPay = !paymentBlocked && remaining > 0;
+    const shouldPoll = canPay && (paymentStatus === 'pending' || paymentStatus === 'partial');
+    const customerName = escapeHtml(order.customer_name || 'Quý khách');
+
+    let heading = 'Thông tin đơn đặt phòng';
+    let bannerHtml = '<div class="vh-success-banner vh-success-banner-warn" role="status" aria-live="polite">Đã ghi nhận thông tin đơn đặt phòng.</div>';
+
+    if (status === 'cancelled') {
+      heading = 'Đơn đã bị hủy';
+      const msg = paymentStatus === 'refunded'
+        ? 'Đơn đã bị hủy và đã hoàn tiền.'
+        : (paymentStatus === 'paid' || (paymentStatus === 'partial' && paid > 0))
+          ? 'Đơn đã bị hủy. Vui lòng liên hệ Vie Lim nếu cần hỗ trợ về khoản đã thanh toán.'
+          : 'Đơn đã bị hủy.';
+      bannerHtml = '<div class="vh-success-banner vh-success-banner-err" role="status" aria-live="polite">' + msg + '</div>';
+    } else if (status === 'no_show') {
+      heading = 'Đơn không nhận phòng';
+      const msg = paymentStatus === 'refunded'
+        ? 'Đơn ở trạng thái không đến nhận phòng và đã được hoàn tiền.'
+        : 'Đơn ở trạng thái không đến nhận phòng. Vui lòng liên hệ Vie Lim nếu cần hỗ trợ.';
+      bannerHtml = '<div class="vh-success-banner vh-success-banner-err" role="status" aria-live="polite">' + msg + '</div>';
+    } else if (paymentStatus === 'refunded') {
+      heading = 'Đơn đã hoàn tiền';
+      bannerHtml = '<div class="vh-success-banner vh-success-banner-warn" role="status" aria-live="polite">Đơn đặt phòng đã được hoàn tiền. Không cần thanh toán thêm.</div>';
+    } else if (status === 'completed') {
+      heading = 'Đơn đã hoàn thành';
+      bannerHtml = '<div class="vh-success-banner vh-success-banner-ok" role="status" aria-live="polite">✓ Đơn đặt phòng đã hoàn thành. Cảm ơn ' + customerName + '!</div>';
+    } else if (paymentStatus === 'paid') {
+      heading = 'Đặt phòng thành công';
+      bannerHtml = '<div class="vh-success-banner vh-success-banner-ok" role="status" aria-live="polite">✓ Thanh toán thành công. Cảm ơn ' + customerName + '!</div>';
+    } else if (payableStatus && (paymentStatus === 'pending' || paymentStatus === 'partial')) {
+      if (remaining <= 0) {
+        heading = 'Đặt phòng thành công';
+        bannerHtml = '<div class="vh-success-banner vh-success-banner-ok" role="status" aria-live="polite">✓ Đặt phòng thành công!</div>';
+      } else if (paymentStatus === 'partial' && paid > 0) {
+        heading = 'Đã nhận đơn — chờ thanh toán';
+        bannerHtml = '<div class="vh-success-banner vh-success-banner-warn" role="status" aria-live="polite">✓ Đã ghi nhận thanh toán ' + Vie.format.vnd(paid) + '. Còn lại ' + Vie.format.vnd(remaining) + ' — trang này sẽ tự cập nhật.</div>';
+      } else {
+        heading = 'Đã nhận đơn — chờ thanh toán';
+        bannerHtml = '<div class="vh-success-banner vh-success-banner-warn" role="status" aria-live="polite">⏳ Đang chờ thanh toán. Trang này sẽ tự cập nhật.</div>';
+      }
+    } else if (status === 'draft') {
+      heading = 'Đơn chưa hoàn tất';
+      bannerHtml = '<div class="vh-success-banner vh-success-banner-warn" role="status" aria-live="polite">Đơn đặt phòng chưa được xác nhận.</div>';
+    }
+
+    return {
+      status,
+      paymentStatus,
+      statusLabel,
+      paymentLabel,
+      paid,
+      total,
+      remaining,
+      paymentBlocked,
+      canPay,
+      shouldPoll,
+      heading,
+      bannerHtml,
+    };
+  }
+
+  function renderSuccessSummary(order, code, phone, state) {
+    const s = state || resolveLegacySuccessState(order);
+    const isPaid = s.paymentStatus === 'paid';
+    const isPendingTag = s.paymentStatus === 'pending' || s.paymentStatus === 'partial';
 
     const items = (order.items || []).map((it) => `
       <li class="vie-public__order-item">
@@ -411,24 +561,15 @@
         <div class="vie-public__muted">${Vie.format.vnd(it.line_total || 0)}</div>
       </li>`).join('');
 
-    const banner = isPaid
-      ? '<div class="vh-success-banner vh-success-banner-ok">✓ Thanh toán thành công. Cảm ơn ' + escapeHtml(order.customer_name || 'Quý khách') + '!</div>'
-      : isCancelled
-      ? '<div class="vh-success-banner vh-success-banner-err">Đơn đã bị hủy.</div>'
-      : isPending
-      ? '<div class="vh-success-banner vh-success-banner-warn">⏳ Đang chờ thanh toán. Trang này sẽ tự cập nhật.</div>'
-      : '<div class="vh-success-banner vh-success-banner-ok">✓ Đặt phòng thành công!</div>';
+    const banner = s.bannerHtml;
 
-    const refreshLink = isPending && !paymentBlocked
+    const refreshLink = s.shouldPoll
       ? `<button type="button" class="vh-btn" data-vie-refresh>Kiểm tra trạng thái</button>`
       : '';
 
-    const paid = Number(order.paid_amount || 0);
-    const total = order.total || 0;
-    const remaining = Math.max(0, total - paid);
     const bank = order.bank_transfer || null;
-    const bankAmount = Number(bank?.amount || remaining);
-    const transferHtml = bank && remaining > 0 && !paymentBlocked ? `
+    const bankAmount = Number(bank?.amount || s.remaining);
+    const transferHtml = bank && s.canPay ? `
       <div class="vh-success-extra vh-bank-box" aria-live="polite">
         <div><strong>Chuyển khoản ngân hàng</strong> <span class="vie-public__muted">— hệ thống sẽ tự cập nhật sau khi nhận được giao dịch</span></div>
         ${bank.qr_url ? `<div class="vh-bank-qr"><img src="${escapeHtml(bank.qr_url)}" alt="Mã QR chuyển khoản" loading="lazy"></div>` : ''}
@@ -440,6 +581,11 @@
         <div><span class="vie-public__muted">Nội dung CK:</span> <strong>${escapeHtml(bank.memo || code)}</strong> <button type="button" class="vh-copy-btn" data-vie-copy="${escapeHtml(bank.memo || code)}">Sao chép</button></div>
       </div>` : '';
 
+    const emailAddress = order.customer_email || order.customer_email_masked || '';
+    const emailHtml = emailAddress
+      ? `<p class="vie-public__muted">Email xác nhận đã được gửi đến <strong>${escapeHtml(emailAddress)}</strong>. Vui lòng kiểm tra hộp thư (cả Spam).</p>`
+      : '';
+
     return `
       ${banner}
       <div class="vh-success-card">
@@ -449,22 +595,22 @@
             <h2 class="vh-success-code">${escapeHtml(order.code || code)}</h2>
           </div>
           <div class="vh-success-status">
-            <span class="vh-tag">${escapeHtml(statusLabel)}</span>
-            <span class="vh-tag ${isPaid ? 'vh-tag-ok' : isPending ? 'vh-tag-warn' : ''}">${escapeHtml(paymentLabel)}</span>
+            <span class="vh-tag">${escapeHtml(s.statusLabel)}</span>
+            <span class="vh-tag ${isPaid ? 'vh-tag-ok' : isPendingTag ? 'vh-tag-warn' : ''}">${escapeHtml(s.paymentLabel)}</span>
           </div>
         </div>
 
         <ul class="vie-public__order-items">${items}</ul>
 
         <div class="vh-success-totals">
-          <div><span>Tổng cộng</span><strong>${Vie.format.vnd(total)}</strong></div>
-          <div><span>Đã thanh toán</span><strong>${Vie.format.vnd(paid)}</strong></div>
-          ${remaining > 0 ? `<div class="vh-line-warn"><span>Còn lại</span><strong>${Vie.format.vnd(remaining)}</strong></div>` : ''}
+          <div><span>Tổng cộng</span><strong>${Vie.format.vnd(s.total)}</strong></div>
+          <div><span>Đã thanh toán</span><strong>${Vie.format.vnd(s.paid)}</strong></div>
+          ${s.remaining > 0 ? `<div class="vh-line-warn"><span>Còn lại</span><strong>${Vie.format.vnd(s.remaining)}</strong></div>` : ''}
         </div>
 
         ${transferHtml}
 
-        <p class="vie-public__muted">Email xác nhận đã được gửi đến ${order.customer_email ? '<strong>' + escapeHtml(order.customer_email) + '</strong>' : 'số điện thoại của bạn'}. Vui lòng kiểm tra hộp thư (cả Spam).</p>
+        ${emailHtml}
 
         ${refreshLink}
       </div>
@@ -501,6 +647,7 @@
         const params = new URLSearchParams(url.search);
         if (detail.checkin) params.set('checkin', detail.checkin);
         if (detail.checkout) params.set('checkout', detail.checkout);
+        if (detail.adults) params.set('adults', String(detail.adults));
         url.search = params.toString();
         a.setAttribute('href', url.pathname + (url.search ? url.search : ''));
       });
@@ -551,7 +698,17 @@
     const quotes = new Map();        // room_id → latest quote object (or {error})
     const inflight = new Map();      // room_id → AbortController
     let appliedCoupon = null;
+    let couponDiscount = 0;
     const idemKey = Vie.format.uuid();
+
+    function clearCoupon() {
+      appliedCoupon = null;
+      couponDiscount = 0;
+      if (couponStatus) {
+        couponStatus.textContent = '';
+        couponStatus.className = 'vh-coupon-status';
+      }
+    }
 
     function readSearch() {
       if (!searchForm) return null;
@@ -671,6 +828,7 @@
     function refreshAllQuotes() {
       const common = readSearch();
       if (!common) return;
+      if (appliedCoupon) clearCoupon();
       roomEls.forEach((el) => fetchQuoteForRoom(el, common));
     }
 
@@ -694,6 +852,7 @@
           ' · <span>' + (common.adults || 0) + ' NL' + (childCount > 0 ? ', ' + childCount + ' trẻ' : '') + '</span>';
       }
 
+      const totalDiscount = (quote.discount || 0) + couponDiscount;
       if (widgetLines) {
         const lines = [];
         if (quote.requires_quote) {
@@ -703,12 +862,13 @@
           if (quote.extra_adult_subtotal) lines.push(line('Phụ thu người lớn', Vie.format.vnd(quote.extra_adult_subtotal)));
           if (quote.child_surcharge_total) lines.push(line('Phụ thu trẻ em', Vie.format.vnd(quote.child_surcharge_total)));
           if (quote.ticket_subtotal) lines.push(line('Vé xe', Vie.format.vnd(quote.ticket_subtotal)));
-          if (quote.discount) lines.push('<div class="vh-line vh-line-discount"><span>Giảm giá</span><span>−' + Vie.format.vnd(quote.discount) + '</span></div>');
+          if (totalDiscount) lines.push('<div class="vh-line vh-line-discount"><span>Giảm giá</span><span>−' + Vie.format.vnd(totalDiscount) + '</span></div>');
         }
         widgetLines.innerHTML = lines.join('');
       }
 
-      const totalText = quote.requires_quote ? 'Liên hệ' : Vie.format.vnd(quote.total || 0);
+      const netTotal = Math.max(0, (quote.total || 0) - couponDiscount);
+      const totalText = quote.requires_quote ? 'Liên hệ' : Vie.format.vnd(netTotal);
       if (widgetTotal) widgetTotal.textContent = totalText;
 
       if (widgetMessages) {
@@ -772,9 +932,9 @@
       if (!couponStatus) return;
       const code = (couponInput?.value || '').trim();
       if (!code) {
-        appliedCoupon = null;
-        couponStatus.textContent = '';
-        couponStatus.className = 'vh-coupon-status';
+        clearCoupon();
+        const pickedQuote = selectedRoomId ? quotes.get(selectedRoomId) : null;
+        if (pickedQuote && !pickedQuote.error) renderWidget(pickedQuote, findRoomElById(selectedRoomId));
         return;
       }
       if (!selectedRoomId) {
@@ -801,15 +961,21 @@
         // → không đọc `valid` thì mã đã dùng vẫn hiện "Áp dụng thành công: −0đ".
         if (!data.valid) {
           appliedCoupon = null;
+          couponDiscount = 0;
+          renderWidget(quote, findRoomElById(selectedRoomId));
           couponStatus.textContent = (data.messages || []).join('. ') || 'Mã không hợp lệ';
           couponStatus.className = 'vh-coupon-status vh-coupon-err';
           return;
         }
         appliedCoupon = code;
-        couponStatus.textContent = 'Áp dụng thành công: −' + Vie.format.vnd(data.discount || 0);
+        couponDiscount = Number(data.discount || 0);
+        renderWidget(quote, findRoomElById(selectedRoomId));
+        couponStatus.textContent = 'Áp dụng thành công: −' + Vie.format.vnd(couponDiscount);
         couponStatus.className = 'vh-coupon-status vh-coupon-ok';
       } catch (e) {
         appliedCoupon = null;
+        couponDiscount = 0;
+        renderWidget(quote, findRoomElById(selectedRoomId));
         couponStatus.textContent = e.errors?.[0]?.message || 'Mã không hợp lệ';
         couponStatus.className = 'vh-coupon-status vh-coupon-err';
       }
@@ -867,6 +1033,9 @@
         // Mã bị server từ chối ở bước tạo đơn → bỏ mã để lần bấm sau không gửi lại.
         if (errs.some((er) => er.code === 'coupon_invalid')) {
           appliedCoupon = null;
+          couponDiscount = 0;
+          const pickedQuote = selectedRoomId ? quotes.get(selectedRoomId) : null;
+          if (pickedQuote && !pickedQuote.error) renderWidget(pickedQuote, findRoomElById(selectedRoomId));
           couponStatus.textContent = errs
             .filter((er) => er.code === 'coupon_invalid')
             .map((er) => er.message)
@@ -925,21 +1094,37 @@
     }
   }
 
-  document.addEventListener('DOMContentLoaded', () => {
-    document.querySelectorAll('[data-vie-hotel]').forEach(initHotelDetail);
-    document.querySelectorAll('[data-vie-checkout]').forEach(initCheckout);
-    // The success template includes a hidden legacy renderer alongside the Vue
-    // mount point. Vue replaces the NOSCRIPT placeholder when it mounts; use
-    // the same state check as success.php's fallback so a missing/failed dist
-    // bundle still gets the legacy lookup/poll.
+  function mountSuccessFallback() {
     const successMount = document.querySelector('[data-vie-public-success]');
     const vueNotMounted = !successMount
       || !successMount.firstElementChild
       || successMount.firstElementChild.tagName === 'NOSCRIPT';
+    const legacyNodes = document.querySelectorAll('[data-vie-success]');
     if (vueNotMounted) {
-      document.querySelectorAll('[data-vie-success]').forEach(initSuccess);
+      legacyNodes.forEach((el) => {
+        el.style.display = '';
+        el.hidden = false;
+        initSuccess(el);
+      });
+    } else {
+      legacyNodes.forEach((el) => {
+        el.style.display = 'none';
+        el.hidden = true;
+      });
     }
+  }
+
+  document.addEventListener('DOMContentLoaded', () => {
+    document.querySelectorAll('[data-vie-hotel]').forEach(initHotelDetail);
+    document.querySelectorAll('[data-vie-checkout]').forEach(initCheckout);
     document.querySelectorAll('[data-vie-search]:not([data-vie-hotel] *)').forEach(initSearch);
     document.querySelectorAll('[data-vie-rooms]:not([data-vie-hotel] *)').forEach(initRooms);
   });
+
+  // Check Vue mount only on window.load so slow module bundle downloads never race with legacy fallback.
+  if (document.readyState === 'complete') {
+    mountSuccessFallback();
+  } else {
+    window.addEventListener('load', mountSuccessFallback, { once: true });
+  }
 })();

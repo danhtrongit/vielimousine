@@ -4,9 +4,19 @@
  *
  * Form đặt phòng public. Prefill room_id / checkin / checkout từ ?room_id=... query.
  */
-$roomId   = isset($_GET['room_id'])  ? (int) $_GET['room_id'] : 0;
-$checkin  = isset($_GET['checkin'])  ? sanitize_text_field((string) $_GET['checkin'])  : date('Y-m-d');
-$checkout = isset($_GET['checkout']) ? sanitize_text_field((string) $_GET['checkout']) : date('Y-m-d', strtotime('+1 day'));
+$today    = function_exists('wp_date') ? wp_date('Y-m-d') : date('Y-m-d');
+$tomorrow = function_exists('wp_date') ? wp_date('Y-m-d', time() + 86400) : date('Y-m-d', strtotime('+1 day'));
+$roomId   = isset($_GET['room_id'])  ? max(0, (int) $_GET['room_id']) : 0;
+$checkin  = isset($_GET['checkin'])  ? sanitize_text_field((string) $_GET['checkin'])  : $today;
+$checkout = isset($_GET['checkout']) ? sanitize_text_field((string) $_GET['checkout']) : $tomorrow;
+if ($checkin === '') {
+    $checkin = $today;
+}
+if ($checkout === '') {
+    $checkout = $tomorrow;
+}
+$adults      = isset($_GET['adults']) ? max(1, min(20, (int) $_GET['adults'])) : 2;
+$bookingType = (isset($_GET['booking_type']) && $_GET['booking_type'] === 'combo') ? 'combo' : 'room';
 ?>
 <div class="vie-public" data-vie-checkout>
   <h1>Đặt phòng</h1>
@@ -17,30 +27,30 @@ $checkout = isset($_GET['checkout']) ? sanitize_text_field((string) $_GET['check
         <div class="vie-public__row">
           <div class="vie-public__field">
             <label for="vie-room-id">Mã phòng <span class="required">*</span></label>
-            <input id="vie-room-id" class="vie-public__input" type="number" name="room_id" min="1" value="<?php echo esc_attr((string) $roomId); ?>" required>
+            <input id="vie-room-id" class="vie-public__input" type="number" name="room_id" min="1" value="<?php echo $roomId > 0 ? esc_attr((string) $roomId) : ''; ?>" placeholder="Nhập mã phòng" required>
           </div>
           <div class="vie-public__field">
             <label for="vie-booking-type">Loại đặt</label>
             <select id="vie-booking-type" class="vie-public__select" name="booking_type">
-              <option value="room" selected>Phòng</option>
-              <option value="combo">Combo (phòng + vé limousine)</option>
+              <option value="room"<?php echo $bookingType === 'room' ? ' selected' : ''; ?>>Phòng</option>
+              <option value="combo"<?php echo $bookingType === 'combo' ? ' selected' : ''; ?>>Combo (phòng + vé limousine)</option>
             </select>
           </div>
         </div>
         <div class="vie-public__row">
           <div class="vie-public__field">
             <label for="vie-checkin">Nhận phòng <span class="required">*</span></label>
-            <input id="vie-checkin" class="vie-public__input" type="date" name="checkin" value="<?php echo esc_attr($checkin); ?>" required>
+            <input id="vie-checkin" class="vie-public__input" type="date" name="checkin" min="<?php echo esc_attr($today); ?>" value="<?php echo esc_attr($checkin); ?>" required>
           </div>
           <div class="vie-public__field">
             <label for="vie-checkout">Trả phòng <span class="required">*</span></label>
-            <input id="vie-checkout" class="vie-public__input" type="date" name="checkout" value="<?php echo esc_attr($checkout); ?>" required>
+            <input id="vie-checkout" class="vie-public__input" type="date" name="checkout" min="<?php echo esc_attr($tomorrow); ?>" value="<?php echo esc_attr($checkout); ?>" required>
           </div>
         </div>
         <div class="vie-public__row">
           <div class="vie-public__field">
             <label for="vie-adults">Số người lớn <span class="required">*</span></label>
-            <input id="vie-adults" class="vie-public__input" type="number" name="adults" min="1" max="20" value="2" required>
+            <input id="vie-adults" class="vie-public__input" type="number" name="adults" min="1" max="20" value="<?php echo esc_attr((string) $adults); ?>" required>
           </div>
           <div class="vie-public__field">
             <label for="vie-child-ages">Tuổi trẻ em (cách nhau dấu phẩy)</label>
@@ -71,16 +81,44 @@ $checkout = isset($_GET['checkout']) ? sanitize_text_field((string) $_GET['check
         </div>
       </fieldset>
 
+      <fieldset class="vie-public__fieldset" data-combo-fields<?php echo $bookingType === 'combo' ? '' : ' style="display: none"'; ?>>
+        <legend>Thông tin đưa đón</legend>
+        <div class="vie-public__field">
+          <label for="vie-pickup-address">Điểm đón <span class="required">*</span></label>
+          <input
+            id="vie-pickup-address"
+            class="vie-public__input"
+            type="text"
+            name="pickup_address"
+            placeholder="Địa chỉ đón khách (số nhà, đường, phường, tỉnh/thành)"
+            <?php echo $bookingType === 'combo' ? 'required' : 'disabled'; ?>
+          >
+        </div>
+        <div class="vie-public__field" style="margin-top: 0.85rem;">
+          <label for="vie-dropoff-address">Điểm trả <span class="required">*</span></label>
+          <select
+            id="vie-dropoff-address"
+            class="vie-public__select"
+            name="dropoff_address"
+            <?php echo $bookingType === 'combo' ? 'required' : 'disabled'; ?>
+          >
+            <option value="">Chọn điểm trả</option>
+            <option value="131 Nguyễn Thái Bình, Phường Bến Thành, TPHCM">131 Nguyễn Thái Bình, Phường Bến Thành, TPHCM</option>
+            <option value="217 Hoàng Hoa Thám, Phường Tân Bình, TPHCM">217 Hoàng Hoa Thám, Phường Tân Bình, TPHCM</option>
+          </select>
+        </div>
+      </fieldset>
+
       <fieldset class="vie-public__fieldset">
         <legend>Mã giảm giá</legend>
         <div class="vie-public__inline-group">
-          <input class="vie-public__input" type="text" name="coupon_code" placeholder="Nhập mã (nếu có)">
+          <input class="vie-public__input" type="text" name="coupon_code" placeholder="Nhập mã (nếu có)" aria-label="Mã giảm giá">
           <button type="button" class="vie-public__btn" data-coupon-apply>Áp dụng</button>
         </div>
-        <div data-coupon-status></div>
+        <div data-coupon-status role="status" aria-live="polite"></div>
       </fieldset>
 
-      <div data-error class="vie-public__error-inline" style="display: none"></div>
+      <div data-error class="vie-public__error-inline" role="alert" aria-live="assertive" style="display: none"></div>
 
       <div style="text-align: right;">
         <button type="submit" class="vie-public__btn vie-public__btn--primary">Đặt phòng</button>

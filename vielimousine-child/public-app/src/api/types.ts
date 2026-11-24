@@ -154,6 +154,8 @@ export interface OrderLookup {
   code: string;
   customer_name: string;
   customer_email?: string | null;
+  customer_email_masked?: string | null;
+  has_customer_email?: boolean;
   status: string;
   payment_status: string;
   total: number;

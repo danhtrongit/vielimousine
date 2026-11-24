@@ -19,13 +19,3 @@
     <p class="vie-public__loading">Đang tải thông tin đơn hàng...</p>
   </div>
 </div>
-<script>
-// Show legacy fallback only if Vue mount hasn't started after 800ms.
-setTimeout(function () {
-  var vueMount = document.querySelector('[data-vie-public-success]');
-  var legacy = document.querySelector('[data-vie-success]');
-  if (!vueMount || !vueMount.firstElementChild || vueMount.firstElementChild.tagName === 'NOSCRIPT') {
-    if (legacy) legacy.style.display = '';
-  }
-}, 800);
-</script>

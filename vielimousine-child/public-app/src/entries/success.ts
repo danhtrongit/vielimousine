@@ -9,4 +9,6 @@ if (el) {
   const app = createApp(SuccessApp);
   installPrimeVue(app);
   app.mount(el);
+  // Vue đã mount → giữ khối fallback legacy luôn ẩn (tránh hiện 2 giao diện).
+  document.querySelector('[data-vie-success]')?.setAttribute('hidden', '');
 }

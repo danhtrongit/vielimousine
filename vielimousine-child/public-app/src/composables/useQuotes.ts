@@ -31,7 +31,7 @@ export async function refreshQuotes(): Promise<void> {
     for (const t of TYPES) tasks.push(fetchQuoteForRoom(rid, t));
   }
   await Promise.all(tasks);
-  priceChecked.value = true;
+  priceChecked.value = quotes.size > 0;
 }
 
 export async function fetchQuoteForRoom(roomId: number, bookingType: BookingType): Promise<void> {
