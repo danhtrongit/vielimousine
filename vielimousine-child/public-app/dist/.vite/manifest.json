@@ -1,14 +1,14 @@
 {
-  "_main-9gwZavM7.css": {
-    "file": "assets/main-9gwZavM7.css",
-    "src": "_main-9gwZavM7.css"
-  },
-  "_main-BifkO1iR.js": {
-    "file": "assets/main-BifkO1iR.js",
+  "_main-D4KXGuji.js": {
+    "file": "assets/main-D4KXGuji.js",
     "name": "main",
     "css": [
-      "assets/main-9gwZavM7.css"
+      "assets/main-jFvU78l6.css"
     ]
+  },
+  "_main-jFvU78l6.css": {
+    "file": "assets/main-jFvU78l6.css",
+    "src": "_main-jFvU78l6.css"
   },
   "_tokens-BAf49Fq4.css": {
     "file": "assets/tokens-BAf49Fq4.css",
@@ -68,26 +68,26 @@
     ]
   },
   "src/entries/hotel.ts": {
-    "file": "assets/hotel-CVg-sFfB.js",
+    "file": "assets/hotel-CBTpz0cT.js",
     "name": "hotel",
     "src": "src/entries/hotel.ts",
     "isEntry": true,
     "imports": [
       "_tokens-C_ykwzRD.js",
-      "_main-BifkO1iR.js"
+      "_main-D4KXGuji.js"
     ],
     "css": [
       "assets/hotel-BsOrsDaW.css"
     ]
   },
   "src/entries/success.ts": {
-    "file": "assets/success-CSpM7dux.js",
+    "file": "assets/success-xzcfmrcE.js",
     "name": "success",
     "src": "src/entries/success.ts",
     "isEntry": true,
     "imports": [
       "_tokens-C_ykwzRD.js",
-      "_main-BifkO1iR.js"
+      "_main-D4KXGuji.js"
     ]
   }
 }

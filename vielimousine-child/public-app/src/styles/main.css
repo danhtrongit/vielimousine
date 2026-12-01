@@ -328,7 +328,8 @@
 
 .vh-room {
   display: grid;
-  grid-template-columns: 240px minmax(0, 1fr) 240px;
+  /* Ảnh phòng rộng theo khung danh sách (≈ vuông với thẻ có 2 lựa chọn giá), CTA gọn lại. */
+  grid-template-columns: clamp(260px, 36%, 340px) minmax(0, 1fr) 230px;
   background: var(--app-card-bg);
   border: 1px solid var(--app-card-border);
   border-radius: var(--radius-xl);
@@ -1344,7 +1345,7 @@
 
 /* Container queries: collapse 3-col room layout in narrow embed contexts */
 @container (max-width: 760px) {
-  .vh-room { grid-template-columns: 200px minmax(0, 1fr); }
+  .vh-room { grid-template-columns: clamp(220px, 42%, 300px) minmax(0, 1fr); }
   .vh-room-cta {
     grid-column: 1 / -1;
     border-left: none;
