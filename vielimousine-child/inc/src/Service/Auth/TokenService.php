@@ -187,17 +187,17 @@ final class TokenService
         ];
     }
 
-    public function revokeOneByRaw(string $rawRefresh, int $actorUserId): void
+    /** @return int|null Chủ của token vừa bị thu hồi, null nếu không có gì để thu hồi. */
+    public function revokeOneByRaw(string $rawRefresh, int $actorUserId): ?int
     {
         $hash = hash('sha256', $rawRefresh);
         $row  = $this->tokenRepo->findByHash($hash);
-        if ($row === null) {
-            return;
+        if ($row === null || !empty($row['revoked_at'])) {
+            return null;
         }
-        if (empty($row['revoked_at'])) {
-            $this->tokenRepo->revoke((int) $row['id']);
-            do_action(HookRegistry::TOKEN_REVOKED, (int) $row['user_id'], (string) $row['family'], 'logout');
-        }
+        $this->tokenRepo->revoke((int) $row['id']);
+        do_action(HookRegistry::TOKEN_REVOKED, (int) $row['user_id'], (string) $row['family'], 'logout');
+        return (int) $row['user_id'];
     }
 
     public function revokeAllForUser(int $userId, string $reason = 'security'): int

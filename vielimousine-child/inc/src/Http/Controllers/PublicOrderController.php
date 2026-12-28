@@ -13,14 +13,15 @@ use Vie\Service\Order\OrderService;
 use Vie\Service\Order\RequiresQuoteException;
 use Vie\Service\Order\StockUnavailableException;
 use Vie\Support\ClientIp;
+use Vie\Support\CostVisibility;
 use Vie\Support\ResponseEnvelope;
 use Vie\Support\Validator;
 use Vie\Validation\Schemas\PublicOrderValidation;
 
 final class PublicOrderController
 {
-    private const RATE_LIMIT_MAX    = 5;
-    private const RATE_LIMIT_WINDOW = 300;
+    public const RATE_LIMIT_MAX    = 5;
+    public const RATE_LIMIT_WINDOW = 300;
 
     public static function create(\WP_REST_Request $request): \WP_REST_Response
     {
@@ -157,6 +158,7 @@ final class PublicOrderController
             foreach ($detail['items'] as &$item) {
                 if (is_array($item)) {
                     unset($item['cost_total'], $item['profit_total']);
+                    $item = CostVisibility::stripSnapshot($item);
                 }
             }
             unset($item);

@@ -59,6 +59,15 @@ final class AuthService
         $this->logActivity('logout', $actorUserId, [], null, null);
     }
 
+    /** Thu hồi refresh token do ứng dụng/hệ thống bên ngoài tự giữ. Token lạ hoặc đã thu hồi: không làm gì. */
+    public function revokeRefresh(string $rawRefresh, ?string $ip, ?string $ua): void
+    {
+        $userId = $this->tokenService->revokeOneByRaw($rawRefresh, 0);
+        if ($userId !== null) {
+            $this->logActivity('logout', $userId, [], $ip, $ua);
+        }
+    }
+
     public function me(int $userId): array
     {
         $user = get_user_by('id', $userId);

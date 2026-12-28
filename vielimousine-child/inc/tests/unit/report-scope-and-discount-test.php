@@ -27,6 +27,7 @@ class WP_REST_Request
     public function __construct(private array $params = []) {}
     public function get_param(string $key): mixed { return $this->params[$key] ?? null; }
     public function get_params(): array { return $this->params; }
+    public function get_header(string $key): ?string { return null; }
 }
 
 class WP_REST_Response

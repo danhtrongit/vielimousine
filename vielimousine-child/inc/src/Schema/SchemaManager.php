@@ -46,6 +46,7 @@ final class SchemaManager
         'vie_coupon'          => CouponSchema::class,
         'vie_coupon_usage'    => CouponUsageSchema::class,
         'vie_token'           => TokenSchema::class,
+        'vie_api_key'         => ApiKeySchema::class,
         'vie_activity_log'    => ActivityLogSchema::class,
         'vie_quote_inquiry'   => QuoteInquirySchema::class,
         'vie_booking_quote'   => BookingQuoteSchema::class,

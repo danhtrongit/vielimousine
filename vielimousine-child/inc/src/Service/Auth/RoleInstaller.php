@@ -13,7 +13,7 @@ namespace Vie\Service\Auth;
  */
 final class RoleInstaller
 {
-    public const VERSION        = '1.0.0';
+    public const VERSION        = '1.1.0';
     public const OPTION_VERSION = 'vie_roles_version';
 
     public const ROLE_SALES         = 'vie_sales';
@@ -22,6 +22,7 @@ final class RoleInstaller
     public const CAP_MANAGE_USERS = 'vie_manage_users';
     public const CAP_MANAGE_BACKUP = 'vie_manage_backup';
     public const CAP_MANAGE_PRICING = 'vie_manage_pricing';
+    public const CAP_MANAGE_API = 'vie_manage_api';
 
     /**
      * "Quản lý khách sạn" = chỉ nội dung: khách sạn + loại phòng + hình ảnh + báo cáo.
@@ -104,6 +105,8 @@ final class RoleInstaller
             $admin->add_cap(self::CAP_MANAGE_BACKUP);
             // Sửa giá (bảng giá/phụ thu/vé) + xem giá vốn·lợi nhuận: chỉ administrator.
             $admin->add_cap(self::CAP_MANAGE_PRICING);
+            // Tài liệu API + khóa API: chỉ administrator.
+            $admin->add_cap(self::CAP_MANAGE_API);
             foreach (self::OBSOLETE_CAPS as $cap) {
                 $admin->remove_cap($cap);
             }
@@ -131,6 +134,7 @@ final class RoleInstaller
                 $role->remove_cap(self::CAP_MANAGE_USERS);
                 $role->remove_cap(self::CAP_MANAGE_BACKUP);
                 $role->remove_cap(self::CAP_MANAGE_PRICING);
+                $role->remove_cap(self::CAP_MANAGE_API);
             }
         }
 

@@ -46,6 +46,7 @@ namespace {
         public function get_param(string $k): mixed { return $this->params[$k] ?? null; }
         public function get_params(): array { return $this->params; }
         public function get_json_params(): array { return $this->json; }
+        public function get_header(string $k): ?string { return null; }
     }
 
     final class WP_REST_Response

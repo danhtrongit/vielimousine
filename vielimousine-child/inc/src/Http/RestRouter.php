@@ -4,6 +4,9 @@ declare(strict_types=1);
 namespace Vie\Http;
 
 use Vie\Http\Controllers\ActivityLogController;
+use Vie\Http\Controllers\ApiAccess\ApiKeyController;
+use Vie\Http\Controllers\ApiAccess\DocsController;
+use Vie\Http\Controllers\ApiAccess\ExternalTokenController;
 use Vie\Http\Controllers\AuthController;
 use Vie\Http\Controllers\BackupController;
 use Vie\Http\Controllers\BookingQuoteController;
@@ -41,13 +44,19 @@ use Vie\Http\Controllers\SurchargePriceController;
 use Vie\Http\Controllers\TicketPriceBulkController;
 use Vie\Http\Controllers\TicketPriceController;
 use Vie\Http\Controllers\TokenController;
+use Vie\Service\Auth\ApiKey\ApiKeyGate;
 use Vie\Service\Auth\AuthMiddleware;
+use Vie\Service\Auth\RoleInstaller;
 
 final class RestRouter
 {
     public static function register(): void
     {
+        ApiKeyGate::register();
+        AuthMiddleware::register();
+        RestErrorEnvelope::register();
         self::registerNoCacheControl();
+        self::registerApiAccess();
         self::registerBookingQuotes();
 
         // Public routes — no auth required
@@ -358,14 +367,45 @@ final class RestRouter
         ]);
     }
 
+    /** Khoá API, token và tài liệu cho ứng dụng/hệ thống bên ngoài. */
+    private static function registerApiAccess(): void
+    {
+        $manageKeys = AuthMiddleware::requireTokenCap(RoleInstaller::CAP_MANAGE_API);
+        register_rest_route(VIE_API_NAMESPACE, '/api-keys', [
+            ['methods' => 'GET',  'callback' => [ApiKeyController::class, 'index'], 'permission_callback' => $manageKeys],
+            ['methods' => 'POST', 'callback' => [ApiKeyController::class, 'store'], 'permission_callback' => $manageKeys],
+        ]);
+        register_rest_route(VIE_API_NAMESPACE, '/api-keys/scopes', [
+            'methods'             => 'GET',
+            'callback'            => [ApiKeyController::class, 'scopes'],
+            'permission_callback' => $manageKeys,
+        ]);
+        register_rest_route(VIE_API_NAMESPACE, '/api-keys/(?P<id>\\d+)/revoke', [
+            'methods'             => 'POST',
+            'callback'            => [ApiKeyController::class, 'revoke'],
+            'permission_callback' => $manageKeys,
+        ]);
+
+        // Không dùng cookie: ứng dụng/hệ thống bên ngoài tự giữ refresh token.
+        foreach (['/auth/token' => 'issue', '/auth/token/refresh' => 'refresh', '/auth/token/revoke' => 'revoke'] as $path => $action) {
+            register_rest_route(VIE_API_NAMESPACE, $path, [
+                'methods'             => 'POST',
+                'callback'            => [ExternalTokenController::class, $action],
+                'permission_callback' => '__return_true',
+            ]);
+        }
+
+        register_rest_route(VIE_API_NAMESPACE, '/docs/openapi', [
+            'methods'             => 'GET',
+            'callback'            => [DocsController::class, 'openapi'],
+            'permission_callback' => AuthMiddleware::requireCap(RoleInstaller::CAP_MANAGE_API),
+        ]);
+    }
+
     /** Quote APIs have their own permissions and never expose a public list. */
     private static function registerBookingQuotes(): void
     {
-        $read = static function (\WP_REST_Request $request): bool {
-            \Vie\Container::get(AuthMiddleware::class)->authenticate($request);
-            return current_user_can('vie_view_own_booking_quotes')
-                || current_user_can('vie_view_all_booking_quotes');
-        };
+        $read = AuthMiddleware::requireAnyCap('vie_view_own_booking_quotes', 'vie_view_all_booking_quotes');
         $write = AuthMiddleware::requireCap('vie_create_booking_quotes');
 
         register_rest_route(VIE_API_NAMESPACE, '/booking-quotes', [
@@ -421,7 +461,7 @@ final class RestRouter
             if ($response instanceof \WP_REST_Response) {
                 $response->header('Cache-Control', 'no-store, no-cache, must-revalidate, max-age=0');
                 $response->header('Pragma', 'no-cache');
-                $response->header('Vary', 'Origin, Authorization');
+                $response->header('Vary', 'Origin, Authorization, X-API-Key');
             }
             // Tín hiệu authoritative cho LiteSpeed (server đọc X-LiteSpeed-Cache-Control).
             do_action('litespeed_control_set_nocache', 'vie/v1 dynamic API');

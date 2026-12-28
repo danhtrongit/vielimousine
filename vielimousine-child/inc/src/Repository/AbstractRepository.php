@@ -19,6 +19,34 @@ abstract class AbstractRepository
         return ['created_at'];
     }
 
+    /**
+     * Mô tả các tham số truy vấn mà {@see self::all()} nhận, dùng để sinh tài liệu API.
+     *
+     * @return array{filters:array<string,array{type:string,column:?string,cast:string}>,sorts:string[],default_sort:array<string,string>,max_per_page:int}
+     */
+    public function describeQuery(): array
+    {
+        $casts   = $this->casts();
+        $filters = [];
+        foreach ($this->filterConfig() as $key => $def) {
+            if ($def['type'] === 'search' && $this->searchableColumns() === []) {
+                continue;
+            }
+            $column = $def['column'] ?? null;
+            $filters[$key] = [
+                'type'   => $def['type'],
+                'column' => $column,
+                'cast'   => $casts[$column ?? ''] ?? 'string',
+            ];
+        }
+        return [
+            'filters'      => $filters,
+            'sorts'        => $this->availableSorts(),
+            'default_sort' => $this->defaultSort(),
+            'max_per_page' => $this->maxPerPage(),
+        ];
+    }
+
     public function find(int $id): ?array
     {
         global $wpdb;

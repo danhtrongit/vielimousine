@@ -51,7 +51,24 @@ final class CostVisibility
         foreach (self::FIELDS as $f) {
             unset($row[$f]);
         }
+        return self::stripSnapshot($row);
+    }
+
+    /** Bản chụp giá của dòng đơn cũng chứa giá vốn, nằm lồng nhiều cấp. */
+    public static function stripSnapshot(array $row): array
+    {
+        if (is_array($row['pricing_snapshot'] ?? null)) {
+            $row['pricing_snapshot'] = self::stripRecursive($row['pricing_snapshot']);
+        }
         return $row;
+    }
+
+    private static function stripRecursive(array $data): array
+    {
+        foreach (self::FIELDS as $f) {
+            unset($data[$f]);
+        }
+        return array_map(static fn($value) => is_array($value) ? self::stripRecursive($value) : $value, $data);
     }
 
     /** @param array<int,array> $rows */

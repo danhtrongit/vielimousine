@@ -37,7 +37,18 @@ final class RateLimiter
             // Không xác định được IP → không rate-limit (đỡ false-positive khi WP-CLI).
             return null;
         }
-        $key = 'vie_rl_' . md5($bucket . '|' . $ip);
+        $state = self::consume($bucket, $ip, $maxReq, $windowSec);
+        return $state['allowed'] ? null : self::deniedResponse($state);
+    }
+
+    /**
+     * Tính một lượt gọi cho $identity (IP, id khoá API…) và cho biết còn trong giới hạn hay không.
+     *
+     * @return array{allowed:bool,limit:int,remaining:int,retry_after:int}
+     */
+    public static function consume(string $bucket, string $identity, int $maxReq, int $windowSec): array
+    {
+        $key = 'vie_rl_' . md5($bucket . '|' . $identity);
         $now = time();
 
         $state = get_transient($key);
@@ -46,22 +57,28 @@ final class RateLimiter
         }
 
         $state['count']++;
-        $remaining = max(0, $maxReq - $state['count']);
         $retryAfter = max(1, $state['reset'] - $now);
 
         // Lưu lại state với TTL còn lại của window.
         set_transient($key, $state, $retryAfter);
 
-        if ($state['count'] > $maxReq) {
-            $resp = ResponseEnvelope::error([
-                ['code' => 'rate_limited', 'field' => null, 'message' => 'Bạn thao tác quá nhanh. Vui lòng thử lại sau ' . $retryAfter . ' giây.'],
-            ], 429);
-            $resp->header('Retry-After', (string) $retryAfter);
-            $resp->header('X-RateLimit-Limit', (string) $maxReq);
-            $resp->header('X-RateLimit-Remaining', '0');
-            return $resp;
-        }
+        return [
+            'allowed'     => $state['count'] <= $maxReq,
+            'limit'       => $maxReq,
+            'remaining'   => max(0, $maxReq - $state['count']),
+            'retry_after' => $retryAfter,
+        ];
+    }
 
-        return null;
+    /** @param array{limit:int,retry_after:int} $state */
+    public static function deniedResponse(array $state): \WP_REST_Response
+    {
+        $resp = ResponseEnvelope::error([
+            ['code' => 'rate_limited', 'field' => null, 'message' => 'Bạn thao tác quá nhanh. Vui lòng thử lại sau ' . $state['retry_after'] . ' giây.'],
+        ], 429);
+        $resp->header('Retry-After', (string) $state['retry_after']);
+        $resp->header('X-RateLimit-Limit', (string) $state['limit']);
+        $resp->header('X-RateLimit-Remaining', '0');
+        return $resp;
     }
 }
