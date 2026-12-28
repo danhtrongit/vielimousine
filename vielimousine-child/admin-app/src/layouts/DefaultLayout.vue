@@ -56,6 +56,8 @@ const navItems = computed<NavItem[]>(() => [
     show: auth.can('vie_manage_settings'), group: 'system' },
   { label: 'Sao lưu', icon: 'pi pi-database', to: '/backup',
     show: auth.can('vie_manage_backup'), group: 'system' },
+  { label: 'Tài liệu API', icon: 'pi pi-code', to: '/api-docs',
+    show: auth.can('vie_manage_api'), group: 'system' },
 ].filter((m) => m.show));
 
 interface NavGroup { key: string; label: string; items: NavItem[] }

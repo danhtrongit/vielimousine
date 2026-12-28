@@ -25,6 +25,7 @@ const filterSchema = computed<FilterDef[]>(() => [
     { label: 'Đăng nhập',   value: 'auth' },
     { label: 'Email',       value: 'mail' },
     { label: 'Phiên token', value: 'token' },
+    { label: 'Khóa API',    value: 'api_key' },
   ]},
   { key: 'action', label: 'Hành động', type: 'string' },
   { key: 'entity_id', label: 'ID đối tượng', type: 'string' },

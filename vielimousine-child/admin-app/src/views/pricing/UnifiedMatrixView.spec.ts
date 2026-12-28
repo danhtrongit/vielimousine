@@ -1,4 +1,4 @@
-import { describe, it, expect, vi, beforeEach } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { mount, flushPromises } from '@vue/test-utils';
 
 const { matrixMock, saveCellsMock, roomBulkMock, ticketBulkMock } = vi.hoisted(() => ({
@@ -55,7 +55,10 @@ function mountView() {
 }
 
 describe('UnifiedMatrixView (ADM2-14, ADM2-16, ADM2-17)', () => {
+  // Dữ liệu mẫu nằm trong tháng 11/2026, còn view mặc định theo ngày hiện tại.
+  afterEach(() => vi.useRealTimers());
   beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['Date'], now: new Date('2026-11-24T09:00:00') });
     vi.clearAllMocks();
     vi.spyOn(window, 'confirm').mockReturnValue(true);
     matrixMock.mockResolvedValue({

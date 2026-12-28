@@ -1,4 +1,4 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { flushPromises, mount } from '@vue/test-utils';
 
 const caps = vi.hoisted(() => ({ value: [] as string[] }));
@@ -66,7 +66,10 @@ const sampleOrders = [
 ] as unknown as Order[];
 
 describe('Reports fixes', () => {
+  // Dữ liệu mẫu nằm trong tháng 11/2026, còn view mặc định theo ngày hiện tại.
+  afterEach(() => vi.useRealTimers());
   beforeEach(() => {
+    vi.useFakeTimers({ toFake: ['Date'], now: new Date('2026-11-24T09:00:00') });
     vi.clearAllMocks();
     caps.value = [];
   });

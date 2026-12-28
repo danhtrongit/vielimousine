@@ -9,6 +9,14 @@ export const api = axios.create({
 
 let refreshing: Promise<void> | null = null;
 
+/** Làm mới phiên quản trị. Mọi nơi dùng chung một lượt gọi vì refresh token bị xoay sau mỗi lần dùng. */
+export function refreshSession(): Promise<void> {
+  if (!refreshing) {
+    refreshing = useAuthStore().refresh().finally(() => { refreshing = null; });
+  }
+  return refreshing;
+}
+
 type FatalConfig = InternalAxiosRequestConfig & { _retry?: boolean; _fatalOnDown?: boolean };
 
 function readFatalHeader(config: InternalAxiosRequestConfig | undefined): boolean {
@@ -50,11 +58,7 @@ api.interceptors.response.use(
     if (status === 401 && config && !config._retry && !config.url?.includes('/auth/')) {
       config._retry = true;
       try {
-        if (!refreshing) {
-          const auth = useAuthStore();
-          refreshing = auth.refresh().finally(() => { refreshing = null; });
-        }
-        await refreshing;
+        await refreshSession();
         return api(config);
       } catch {
         const auth = useAuthStore();
